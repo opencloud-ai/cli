@@ -1215,4 +1215,136 @@ describe("ingress protocol 1: route intents, route grants and the route table", 
       computeRouteDecision(fresh, { ...revision, instances: [{ ...ready, ingressProtocols: [] }] }, parsed),
     ).toEqual({ kind: "wait", reason: "starting" });
   });
+
+  it("validates persistent volume mounts, preserves legacy stateless launch identity, and handles mixed-version hellos", async () => {
+    const {
+      computeVolumeMountPathSchema,
+      computeVolumeMountSchema,
+      computeWorkerHelloSchema,
+      computeRemoveVolumeRequestSchema,
+      computeRemoveVolumeResponseSchema,
+      computeHostQuiescenceRefusalReasonSchema,
+      volumeMaxInodes,
+    } = await import("./index.js");
+    const { z } = await import("zod");
+
+    expect(volumeMaxInodes(1)).toBe(131_072);
+    expect(volumeMaxInodes(5)).toBe(655_360);
+    expect(volumeMaxInodes(20)).toBe(2_000_000);
+    expect(volumeMaxInodes(50)).toBe(2_000_000);
+
+    for (const valid of ["/data", "/home/node", "/var/lib/app", "/opt/t3"]) {
+      expect(computeVolumeMountPathSchema.safeParse(valid).success, valid).toBe(true);
+    }
+    for (const invalid of ["/", "/work", "/work/sub", "/tmp", "/etc/passwd", "/var", "/var/tmp/x", "/data/", "/a/../b"]) {
+      expect(computeVolumeMountPathSchema.safeParse(invalid).success, invalid).toBe(false);
+    }
+
+    const mount = {
+      volumeId: id,
+      mountPath: "/data",
+      sizeMib: 10240 as const,
+      maxInodes: volumeMaxInodes(10),
+      expect: "create" as const,
+    };
+    expect(computeVolumeMountSchema.parse(mount)).toEqual(mount);
+
+    // Stateless launch keeps exact legacy identity payload without a volumes key.
+    const statelessWorker = {
+      ...launch,
+      kind: "worker" as const,
+      executionId: null,
+      attempt: null,
+      executionTimeoutSeconds: null,
+      executionDeadline: null,
+      replicaSlot: 0,
+    };
+    expect(computeLaunchIdentityPayload(statelessWorker)).not.toContain("volumes");
+    // Volume-backed worker requires replicaSlot 0; jobs cannot mount volumes.
+    expect(computeLaunchRequestSchema.safeParse({ ...statelessWorker, volumes: [mount] }).success).toBe(true);
+    expect(computeLaunchRequestSchema.safeParse({ ...statelessWorker, replicaSlot: 1, volumes: [mount] }).success).toBe(
+      false,
+    );
+    expect(computeLaunchRequestSchema.safeParse({ ...launch, volumes: [mount] }).success).toBe(false);
+    expect(computeLaunchIdentityPayload({ ...statelessWorker, volumes: [mount] })).not.toBe(
+      computeLaunchIdentityPayload({ ...statelessWorker, volumes: [{ ...mount, expect: "existing" }] }),
+    );
+
+    // Journaled missing-volume preparation error reason requires a preparationErrorCode.
+    const missingInspection = {
+      ...inspection,
+      state: "failed" as const,
+      processStartedAt: null,
+      processStoppedAt: null,
+      exitCode: null,
+      signal: null,
+      stopConfirmed: true,
+      preparationErrorCode: "COMPUTE_RUNTIME_UNAVAILABLE" as const,
+      preparationErrorReason: "volume_missing" as const,
+    };
+    expect(computeInspectionSchema.parse(missingInspection).preparationErrorReason).toBe("volume_missing");
+    expect(
+      computeInspectionSchema.safeParse({ ...inspection, preparationErrorReason: "volume_missing" }).success,
+    ).toBe(false);
+
+    // Mixed-version hello compatibility in both directions:
+    // 1) New Control accepts legacy worker hello (omitting persistentVolumes and volumeGiB).
+    const baseHello = {
+      protocolVersions: [1],
+      installationId: id,
+      workerId: id,
+      workerBootId: id,
+      observedAt: lease.expiresAt,
+      clockUncertaintyMilliseconds: 10,
+      capabilities: {
+        operatingSystem: "linux",
+        architecture: "amd64",
+        sandbox: "runsc",
+        policyVersion: 1,
+        scratchQuota: true,
+        egressGuard: true,
+        independentWatchdog: true,
+      },
+      capacity: { cpu: 4, memoryGiB: 8, scratchGiB: 40, instances: 4 },
+    };
+    expect(computeWorkerHelloSchema.parse(baseHello).capabilities.persistentVolumes).toBeUndefined();
+    expect(computeWorkerHelloSchema.parse(baseHello).capacity.volumeGiB).toBeUndefined();
+    // 2) New Control accepts opted-in worker hello with persistentVolumes & volumeGiB.
+    const volumeHello = {
+      ...baseHello,
+      capabilities: { ...baseHello.capabilities, persistentVolumes: true },
+      capacity: { ...baseHello.capacity, volumeGiB: 20 },
+    };
+    expect(computeWorkerHelloSchema.parse(volumeHello).capacity.volumeGiB).toBe(20);
+    // 3) Pre-volume strict Control schema accepts volumeGiB=0 (omitted keys) and rejects opted-in extra keys.
+    const legacyStrictHello = z
+      .object({
+        capabilities: z
+          .object({
+            operatingSystem: z.literal("linux"),
+            architecture: z.literal("amd64"),
+            sandbox: z.literal("runsc"),
+            policyVersion: z.literal(1),
+            scratchQuota: z.literal(true),
+            egressGuard: z.literal(true),
+            independentWatchdog: z.literal(true),
+          })
+          .strict(),
+        capacity: z
+          .object({ cpu: z.number(), memoryGiB: z.number(), scratchGiB: z.number(), instances: z.number() })
+          .strict(),
+      })
+      .passthrough();
+    expect(legacyStrictHello.safeParse(baseHello).success).toBe(true);
+    expect(legacyStrictHello.safeParse(volumeHello).success).toBe(false);
+
+    // removeVolume operation and quiescence refusal reason.
+    expect(
+      computeRemoveVolumeRequestSchema.parse({ protocolVersion: 1, installationId: id, workerId: id, volumeId: id }),
+    ).toMatchObject({ volumeId: id });
+    expect(computeRemoveVolumeResponseSchema.parse({ removed: false })).toEqual({ removed: false });
+    expect(computeRemoveVolumeResponseSchema.parse({ removed: true })).toEqual({ removed: true });
+    expect(computeWorkerOperations.removeVolume.path).toBe("/v1/volumes/remove");
+    expect(computeHostQuiescenceRefusalReasonSchema.safeParse("volume_operation_pending").success).toBe(true);
+  });
 });

@@ -89,9 +89,55 @@ describe("container manifest contracts", () => {
   });
   it("defaults new installation modes and the feature flag off", () => {
     const capabilities = installationCapabilitiesSchema.parse({}).compute;
-    expect(capabilities).toEqual({ jobs: false, services: false, workers: false, containerFrontend: false });
+    expect(capabilities).toEqual({
+      jobs: false,
+      services: false,
+      workers: false,
+      containerFrontend: false,
+      persistentVolumes: false,
+      imageRegistry: false,
+      imageBuilds: false,
+    });
     expect(resolvePlatformFeatureFlag("container-compute", {})).toEqual({ enabled: false, source: "default" });
     expect(unsupportedComputeCapabilities({ frontend: { container: "web" }, containers: [containerDefinitionSchema.parse(service)] }, capabilities)).toEqual(["services", "containerFrontend"]);
+  });
+  it("validates single-writer persistent volumes on services and workers, rejecting jobs, unsafe mounts, multi-instance scaling and duplicate names", () => {
+    const volService = {
+      ...service,
+      service: { ...service.service, scaling: { minInstances: 0, maxInstances: 1 } },
+      volumes: [{ name: "data", mountPath: "/data", sizeGiB: 10 }],
+    };
+    const volWorker = {
+      ...worker,
+      worker: { replicas: 1, maxReplicas: 1 },
+      volumes: [{ name: "state", mountPath: "/home/node", sizeGiB: 50 }],
+    };
+    const parsed = parseManifest({ ...base, containers: [volService, volWorker] });
+    expect(parsed.schemaVersion).toBe(3);
+    // Stateless manifests omit volumes completely, preserving legacy normalized JSON.
+    expect(containerDefinitionSchema.parse(service)).not.toHaveProperty("volumes");
+    // Jobs cannot mount persistent volumes.
+    expect(containerDefinitionSchema.safeParse({ ...job, volumes: [{ name: "data", mountPath: "/data", sizeGiB: 1 }] }).success).toBe(false);
+    // Services and workers with volumes must cap maxInstances/maxReplicas to 1.
+    expect(containerDefinitionSchema.safeParse({ ...service, volumes: [{ name: "data", mountPath: "/data", sizeGiB: 1 }] }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({ ...worker, worker: { replicas: 1, maxReplicas: 2 }, volumes: [{ name: "data", mountPath: "/data", sizeGiB: 1 }] }).success).toBe(false);
+    // Unsafe or reserved mount paths are rejected.
+    for (const mountPath of ["/", "/work", "/work/sub", "/tmp", "/etc/app", "/var", "/var/run/x", "/data/", "/data/../etc", "/a b", "relative"]) {
+      expect(containerDefinitionSchema.safeParse({ ...volService, volumes: [{ name: "data", mountPath, sizeGiB: 1 }] }).success, mountPath).toBe(false);
+    }
+    // Allowed sizes only, max 1 volume per workload, unique volume names across containers.
+    expect(containerDefinitionSchema.safeParse({ ...volService, volumes: [{ name: "data", mountPath: "/data", sizeGiB: 3 }] }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({ ...volService, volumes: [{ name: "a", mountPath: "/a", sizeGiB: 1 }, { name: "b", mountPath: "/b", sizeGiB: 1 }] }).success).toBe(false);
+    expect(() => parseManifest({ ...base, containers: [volService, { ...volWorker, volumes: [{ name: "data", mountPath: "/state", sizeGiB: 1 }] }] })).toThrow(/unique/i);
+    // Capability check flags persistentVolumes when compute is on without volumes.
+    expect(unsupportedComputeCapabilities(
+      { frontend: { directory: "frontend" }, containers: [containerDefinitionSchema.parse(volService)] },
+      { jobs: true, services: true, workers: true, containerFrontend: true, persistentVolumes: false },
+    )).toEqual(["persistentVolumes"]);
+    expect(unsupportedComputeCapabilities(
+      { frontend: { directory: "frontend" }, containers: [containerDefinitionSchema.parse(volService)] },
+      { jobs: true, services: true, workers: true, containerFrontend: true, persistentVolumes: true },
+    )).toEqual([]);
   });
 });
 
@@ -216,9 +262,11 @@ describe("compute API errors and money", () => {
 describe("the page a site visitor gets for a compute refusal", () => {
   it("tells the visitor plainly whether waiting helps, keeps the builder's message out, and escapes the request ID", () => {
     const paused = computeRefusalPage({ statusCode: 503, code: "COMPUTE_SERVICE_UNAVAILABLE", details: { retryable: false } }, "<id-1>");
+    expect(paused).toContain('<meta name="color-scheme" content="light dark">');
+    expect(paused).toContain("prefers-color-scheme:dark");
     expect(paused).toContain("<h1>This site isn't available right now</h1><p>Please try again later.</p>");
     expect(paused).toContain("COMPUTE_SERVICE_UNAVAILABLE · &#60;id-1&#62;");
-    expect(paused).not.toMatch(/<script|<form|<a |OpenCloud|containers get|service web/);
+    expect(paused).not.toMatch(/<script|<form|<a |OpenCloud|Sprout|containers get|service web/i);
     expect(computeRefusalPage({ statusCode: 503, code: "COMPUTE_STARTING_PENDING", details: { retryable: true } }, "id-2")).toContain("Please try again in a moment.");
     expect(computeRefusalPage({ statusCode: 429, code: "COMPUTE_CONCURRENCY_EXCEEDED" }, "id-3")).toContain("<h1>This site is busy right now</h1><p>Please try again in a moment.</p>");
   });

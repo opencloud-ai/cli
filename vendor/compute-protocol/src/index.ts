@@ -207,6 +207,101 @@ export const computeInputGrantSchema = z
     // binding, execution, current lease and transferId (POST /v1/files/input).
   })
   .strict();
+export const COMPUTE_VOLUME_RESERVED_MOUNT_ROOTS = Object.freeze([
+  "/bin",
+  "/boot",
+  "/dev",
+  "/etc",
+  "/lib",
+  "/lib64",
+  "/opencloud",
+  "/proc",
+  "/root",
+  "/run",
+  "/sbin",
+  "/sys",
+  "/tmp",
+  "/usr",
+  "/work",
+  "/var/run",
+  "/var/lock",
+  "/var/tmp",
+] as const);
+export const computeVolumeSizeGiBSchema = z.union([
+  z.literal(1),
+  z.literal(2),
+  z.literal(5),
+  z.literal(10),
+  z.literal(20),
+  z.literal(50),
+]);
+export type ComputeVolumeSizeGiB = z.infer<typeof computeVolumeSizeGiBSchema>;
+export const computeVolumeSizeMibSchema = z.union([
+  z.literal(1024),
+  z.literal(2048),
+  z.literal(5120),
+  z.literal(10240),
+  z.literal(20480),
+  z.literal(51200),
+]);
+export type ComputeVolumeSizeMib = z.infer<typeof computeVolumeSizeMibSchema>;
+export const computeVolumeMountPathSchema = z
+  .string()
+  .min(2)
+  .max(240)
+  .regex(
+    /^\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/,
+    "Mount path must be a normalized absolute POSIX path without spaces or trailing slash",
+  )
+  .refine(
+    (value) => value.split("/").slice(1).every((segment) => segment !== "." && segment !== ".."),
+    "Mount path must not contain relative segments",
+  )
+  .refine(
+    (value) =>
+      value !== "/var" &&
+      COMPUTE_VOLUME_RESERVED_MOUNT_ROOTS.every((root) => value !== root && !value.startsWith(`${root}/`)),
+    "Mount path targets a reserved system or runtime directory",
+  );
+export function volumeMaxInodes(sizeGiB: number): number {
+  return Math.min(2_000_000, sizeGiB * 131_072);
+}
+export const computeVolumeMountSchema = z
+  .object({
+    volumeId: computeIdSchema,
+    mountPath: computeVolumeMountPathSchema,
+    sizeMib: computeVolumeSizeMibSchema,
+    maxInodes: z.number().int().min(65_536).max(2_000_000),
+    expect: z.enum(["create", "existing"]),
+  })
+  .strict();
+export type ComputeVolumeMount = z.infer<typeof computeVolumeMountSchema>;
+
+export const computeRegistryAuthorizationSchema = z
+  .object({
+    registryHost: z
+      .string()
+      .min(1)
+      .max(253)
+      .regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$/),
+    username: z.string().min(1).max(1_024),
+    password: z.string().min(1).max(16_384),
+  })
+  .strict();
+export type ComputeRegistryAuthorization = z.infer<typeof computeRegistryAuthorizationSchema>;
+export const computeVerifiedImageReceiptSchema = z
+  .object({
+    compressedBytes: computeIntegerSchema.refine(
+      (value) => /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) <= 5n * 1_073_741_824n,
+    ),
+    unpackedBytes: computeIntegerSchema.refine(
+      (value) => /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) <= 10n * 1_073_741_824n,
+    ),
+    os: z.literal("linux"),
+    architecture: z.literal("amd64"),
+  })
+  .strict();
+export type ComputeVerifiedImageReceipt = z.infer<typeof computeVerifiedImageReceiptSchema>;
 export const computeLaunchRequestSchema = z
   .object({
     protocolVersion: computeProtocolVersionSchema,
@@ -243,6 +338,7 @@ export const computeLaunchRequestSchema = z
     input: computeBoundedJsonSchema.optional(),
     inputs: z.array(computeInputGrantSchema).max(16).default([]),
     outputs: computeOutputPolicySchema.optional(),
+    volumes: z.array(computeVolumeMountSchema).min(1).max(1).optional(),
     service: z
       .object({
         port: z.number().int().min(1024).max(65_535),
@@ -255,6 +351,10 @@ export const computeLaunchRequestSchema = z
       .optional(),
     /** Opaque instance-scoped capability; never an owner credential. */
     capabilityToken: z.string().min(32).max(8_192).optional(),
+    /** Short-lived repo-scoped pull credential for customer/B2-retained registry images (never hashed into launch identity). */
+    imageRegistryAuthorization: computeRegistryAuthorizationSchema.optional(),
+    /** Control-supplied verified receipt for customer/B2-retained registry images (never hashed into launch identity). */
+    imageVerifiedReceipt: computeVerifiedImageReceiptSchema.optional(),
   })
   .strict()
   .superRefine((request, context) => {
@@ -273,6 +373,12 @@ export const computeLaunchRequestSchema = z
           path: ["executionDeadline"],
           message: "Retries retain the original first-start deadline",
         });
+      if (request.volumes?.length)
+        context.addIssue({
+          code: "custom",
+          path: ["volumes"],
+          message: "Jobs cannot mount persistent volumes",
+        });
     } else if (
       request.executionId !== null ||
       request.attempt !== null ||
@@ -286,6 +392,12 @@ export const computeLaunchRequestSchema = z
         message: "Steady instances require a replica slot and cannot carry job input or outputs",
       });
     }
+    if (request.volumes?.length && request.replicaSlot !== 0)
+      context.addIssue({
+        code: "custom",
+        path: ["replicaSlot"],
+        message: "Volume-backed instances require replicaSlot 0",
+      });
     if (request.kind !== "job" && (request.executionTimeoutSeconds !== null || request.executionDeadline !== null))
       context.addIssue({ code: "custom", message: "Steady instances cannot carry job execution deadlines" });
     if ((request.kind === "service") !== (request.service !== undefined))
@@ -305,8 +417,16 @@ export type ComputeLaunchRequest = z.infer<typeof computeLaunchRequestSchema>;
  * appears in it only as its version (`secretVersions`), never its value; a
  * launch without secrets keeps its legacy bytes. */
 export function computeLaunchIdentityPayload(raw: unknown): string {
-  const { lease, networkAllowance, capabilityToken, inputs, secretVersions, ...configuration } =
-    computeLaunchRequestSchema.parse(raw);
+  const {
+    lease,
+    networkAllowance,
+    capabilityToken,
+    imageRegistryAuthorization,
+    imageVerifiedReceipt,
+    inputs,
+    secretVersions,
+    ...configuration
+  } = computeLaunchRequestSchema.parse(raw);
   const secrets = Object.keys(secretVersions ?? {}).sort();
   if (!secrets.length) return JSON.stringify({ ...configuration, inputs });
   const env = Object.fromEntries(Object.entries(configuration.env).filter(([name]) => !secrets.includes(name)));
@@ -346,6 +466,8 @@ export const computePreparationErrorCodeSchema = z.enum([
   "COMPUTE_RUNTIME_UNAVAILABLE",
 ]);
 export type ComputePreparationErrorCode = z.infer<typeof computePreparationErrorCodeSchema>;
+export const computePreparationErrorReasonSchema = z.enum(["volume_missing"]);
+export type ComputePreparationErrorReason = z.infer<typeof computePreparationErrorReasonSchema>;
 export const computeInspectionSchema = z
   .object({
     protocolVersion: computeProtocolVersionSchema,
@@ -364,6 +486,7 @@ export const computeInspectionSchema = z
     stopConfirmed: z.boolean(),
     terminationReason: computeTerminationReasonSchema.nullable().default(null),
     preparationErrorCode: computePreparationErrorCodeSchema.nullable().default(null),
+    preparationErrorReason: computePreparationErrorReasonSchema.optional(),
     /** Durable observation sequence, independent of usage. Replays preserve the
      * complete snapshot, including observedAt, until inspection-visible facts change. */
     sourceSequence: computeIntegerSchema,
@@ -386,6 +509,13 @@ export const computeInspectionSchema = z
         code: "custom",
         path: ["preparationErrorCode"],
         message: "Preparation errors require terminal confirmed no-start failure evidence",
+      });
+    }
+    if (inspection.preparationErrorReason !== undefined && inspection.preparationErrorCode === null) {
+      context.addIssue({
+        code: "custom",
+        path: ["preparationErrorReason"],
+        message: "Preparation error reason requires a preparationErrorCode",
       });
     }
   });
@@ -525,19 +655,15 @@ export const computePrepareImageRequestSchema = z
     protocolVersion: computeProtocolVersionSchema,
     imageDigest: computePinnedImageSchema,
     deadline: computeTimestampSchema,
+    /** Short-lived repo-scoped pull credential for B2-backed customer/retained registry images (M3). */
+    registryAuthorization: computeRegistryAuthorizationSchema.optional(),
+    /** Control-supplied verified receipt metadata replacing local mirror `opencloud-retention` lookup (M3). */
+    verifiedReceipt: computeVerifiedImageReceiptSchema.optional(),
   })
   .strict();
-export const computePrepareImageResponseSchema = z
-  .object({
+export const computePrepareImageResponseSchema = computeVerifiedImageReceiptSchema
+  .extend({
     imageDigest: computePinnedImageSchema,
-    compressedBytes: computeIntegerSchema.refine(
-      (value) => /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) <= 5n * 1_073_741_824n,
-    ),
-    unpackedBytes: computeIntegerSchema.refine(
-      (value) => /^(0|[1-9][0-9]*)$/.test(value) && BigInt(value) <= 10n * 1_073_741_824n,
-    ),
-    os: z.literal("linux"),
-    architecture: z.literal("amd64"),
   })
   .strict();
 
@@ -924,6 +1050,8 @@ export const computeWorkerHelloSchema = z
         independentWatchdog: z.literal(true),
         /** Ingress protocol versions this worker serves; absent before versioning. */
         ingressProtocols: z.array(computeIngressProtocolSchema).min(1).max(8).optional(),
+        /** Advertised only when the host is opted into persistent volumes (`volumeGiB > 0`). */
+        persistentVolumes: z.boolean().optional(),
       })
       .strict(),
     capacity: z
@@ -932,6 +1060,7 @@ export const computeWorkerHelloSchema = z
         memoryGiB: z.number().int().min(1).max(1_048_576),
         scratchGiB: z.number().int().min(1).max(1_048_576),
         instances: z.number().int().min(1).max(10_000),
+        volumeGiB: z.number().int().min(0).max(1_048_576).optional(),
       })
       .strict(),
   })
@@ -1069,6 +1198,7 @@ export const computeHostQuiescenceRefusalReasonSchema = z.enum([
   "background_delivery_pending",
   "log_mutation_pending",
   "ingress_delivery_pending",
+  "volume_operation_pending",
   "allowance_identity",
   "allowance_retirement_conflict",
   "allowance_retirement_disposition",
@@ -1500,6 +1630,18 @@ export const computeCleanupResponseSchema = z.object({ released: z.literal(true)
 export type ComputeCleanupRequest = z.infer<typeof computeCleanupRequestSchema>;
 export type ComputeCleanupResponse = z.infer<typeof computeCleanupResponseSchema>;
 
+export const computeRemoveVolumeRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    installationId: computeIdSchema,
+    workerId: computeIdSchema,
+    volumeId: computeIdSchema,
+  })
+  .strict();
+export const computeRemoveVolumeResponseSchema = z.object({ removed: z.boolean() }).strict();
+export type ComputeRemoveVolumeRequest = z.infer<typeof computeRemoveVolumeRequestSchema>;
+export type ComputeRemoveVolumeResponse = z.infer<typeof computeRemoveVolumeResponseSchema>;
+
 /** Control owns connection authorization and credential custody. Its trusted runtime
  * fetcher receives host-scoped credentials over mTLS and retains OCI bytes. Sandbox
  * launches receive only the resulting mirrored digest, never registry credentials. */
@@ -1516,18 +1658,7 @@ export const computeResolvedImageSchema = computePrepareImageResponseSchema.exte
 export const computeImageFetchRequestSchema = computeResolveImageRequestSchema
   .omit({ registryConnectionId: true })
   .extend({
-    registryAuthorization: z
-      .object({
-        registryHost: z
-          .string()
-          .min(1)
-          .max(253)
-          .regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$/),
-        username: z.string().min(1).max(1_024),
-        password: z.string().min(1).max(16_384),
-      })
-      .strict()
-      .optional(),
+    registryAuthorization: computeRegistryAuthorizationSchema.optional(),
   })
   .strict();
 export type ComputeResolvedImage = z.infer<typeof computeResolvedImageSchema>;
@@ -1709,6 +1840,12 @@ export const computeWorkerOperations = {
     input: computeCleanupRequestSchema,
     output: computeCleanupResponseSchema,
   },
+  removeVolume: {
+    method: "POST",
+    path: "/v1/volumes/remove",
+    input: computeRemoveVolumeRequestSchema,
+    output: computeRemoveVolumeResponseSchema,
+  },
   collectNetworkUsage: {
     method: "POST",
     path: "/v1/instances/network-usage",
@@ -1735,5 +1872,444 @@ export interface ComputeBackend {
   collectOutputs(request: ComputeOutputCollectionRequest): Promise<ComputeOutputCollectionResponse>;
   observeResources(request: ComputeInspectRequest): Promise<ComputeResourceObservation | null>;
   cleanup(request: ComputeCleanupRequest): Promise<ComputeCleanupResponse>;
+  removeVolume(request: ComputeRemoveVolumeRequest): Promise<ComputeRemoveVolumeResponse>;
   collectNetworkUsage(request: ComputeCollectUsageRequest): Promise<ComputeNetworkUsagePage>;
 }
+
+// ---------------------------------------------------------------------------
+// Customer Image Building (ImageBuilderBackend), Verifier & Registry Gate (ADR 0007)
+// ---------------------------------------------------------------------------
+
+const computeRepositoryNameSchema = z
+  .string()
+  .min(1)
+  .max(255)
+  .regex(/^[a-z0-9]+(?:[._/-][a-z0-9]+)*$/);
+const computeImageTagSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/);
+const computeDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const computeRegistryHostSchema = z
+  .string()
+  .min(1)
+  .max(253)
+  .regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$/);
+const computeDockerfilePathSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine(
+    (value) =>
+      !value.startsWith("/") &&
+      !value.includes("\\") &&
+      !value.includes("\u0000") &&
+      !value.split("/").some((segment) => segment === "" || segment === "." || segment === ".."),
+    "Dockerfile path must be a normalized relative path inside the build context",
+  );
+
+export const computeImageBuildStartRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    buildId: computeIdSchema,
+    organisationId: computeIdSchema,
+    appId: computeIdSchema.nullable(),
+    registryHost: computeRegistryHostSchema,
+    stagingRepository: computeRepositoryNameSchema,
+    stagingTag: computeImageTagSchema.default("candidate"),
+    cacheRepository: computeRepositoryNameSchema.nullable(),
+    dockerfilePath: computeDockerfilePathSchema.default("Dockerfile"),
+    buildArgs: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/), z.string().max(4_096)).default({}),
+    /** Dispatch-minted 1-hour staging-only Bearer JWT mounted into guest /dev/vdc docker config. */
+    stagingToken: z.string().min(16).max(49_152),
+    /** Base64-encoded validated .tar.gz build context or control-plane fetch URL. */
+    contextTarGzBase64: z.string().max(150 * 1024 * 1024).optional(),
+    contextSha256: computeSha256Schema,
+    contextBytes: z.number().int().min(1).max(100 * 1024 * 1024),
+    contextFileCount: z.number().int().min(1).max(20_000),
+    vcpu: z.number().int().min(1).max(4).default(2),
+    memoryMib: z.number().int().min(512).max(8_192).default(4_096),
+    scratchGib: z.number().int().min(1).max(20).default(15),
+    timeoutSeconds: z.number().int().min(30).max(1_800).default(900),
+    leaseExpiresAt: computeTimestampSchema,
+  })
+  .strict();
+export type ComputeImageBuildStartRequest = z.infer<typeof computeImageBuildStartRequestSchema>;
+
+export const computeImageBuildStartResponseSchema = z
+  .object({
+    buildId: computeIdSchema,
+    builderId: z.string().min(1).max(128),
+    accepted: z.literal(true),
+    startedAt: computeTimestampSchema,
+  })
+  .strict();
+export type ComputeImageBuildStartResponse = z.infer<typeof computeImageBuildStartResponseSchema>;
+
+export const computeImageBuildIdRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    buildId: computeIdSchema,
+  })
+  .strict();
+export type ComputeImageBuildIdRequest = z.infer<typeof computeImageBuildIdRequestSchema>;
+
+export const computeImageBuildRuntimeStateSchema = z.enum([
+  "starting",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+  "timed_out",
+  "not_found",
+]);
+export type ComputeImageBuildRuntimeState = z.infer<typeof computeImageBuildRuntimeStateSchema>;
+
+export const computeImageBuildInspectResponseSchema = z
+  .object({
+    buildId: computeIdSchema,
+    state: computeImageBuildRuntimeStateSchema,
+    exitCode: z.number().int().min(0).max(255).nullable(),
+    startedAt: computeTimestampSchema.nullable(),
+    finishedAt: computeTimestampSchema.nullable(),
+    errorCode: z.string().max(128).nullable(),
+    errorMessage: z.string().max(1_024).nullable(),
+    logBytes: z.number().int().min(0),
+    logsTruncated: z.boolean(),
+  })
+  .strict();
+export type ComputeImageBuildInspectResponse = z.infer<typeof computeImageBuildInspectResponseSchema>;
+
+export const computeImageBuildLogsRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    buildId: computeIdSchema,
+    cursor: z.number().int().min(0).default(0),
+    limitBytes: z.number().int().min(1_024).max(1_048_576).default(262_144),
+  })
+  .strict();
+export type ComputeImageBuildLogsRequest = z.infer<typeof computeImageBuildLogsRequestSchema>;
+
+export const computeImageBuildLogsResponseSchema = z
+  .object({
+    buildId: computeIdSchema,
+    cursor: z.number().int().min(0),
+    nextCursor: z.number().int().min(0),
+    chunk: z.string(),
+    truncated: z.boolean(),
+    done: z.boolean(),
+  })
+  .strict();
+export type ComputeImageBuildLogsResponse = z.infer<typeof computeImageBuildLogsResponseSchema>;
+
+export const computeImageBuildActionResponseSchema = z
+  .object({
+    buildId: computeIdSchema,
+    ok: z.literal(true),
+  })
+  .strict();
+export type ComputeImageBuildActionResponse = z.infer<typeof computeImageBuildActionResponseSchema>;
+
+export const computeImageBuilderOperations = {
+  startBuild: {
+    method: "POST",
+    path: "/v1/builds/start",
+    input: computeImageBuildStartRequestSchema,
+    output: computeImageBuildStartResponseSchema,
+  },
+  inspectBuild: {
+    method: "POST",
+    path: "/v1/builds/inspect",
+    input: computeImageBuildIdRequestSchema,
+    output: computeImageBuildInspectResponseSchema,
+  },
+  streamLogs: {
+    method: "POST",
+    path: "/v1/builds/logs",
+    input: computeImageBuildLogsRequestSchema,
+    output: computeImageBuildLogsResponseSchema,
+  },
+  cancelBuild: {
+    method: "POST",
+    path: "/v1/builds/cancel",
+    input: computeImageBuildIdRequestSchema,
+    output: computeImageBuildActionResponseSchema,
+  },
+  cleanup: {
+    method: "POST",
+    path: "/v1/builds/cleanup",
+    input: computeImageBuildIdRequestSchema,
+    output: computeImageBuildActionResponseSchema,
+  },
+} as const;
+
+export interface ImageBuilderBackend {
+  startBuild(request: ComputeImageBuildStartRequest): Promise<ComputeImageBuildStartResponse>;
+  inspectBuild(request: ComputeImageBuildIdRequest): Promise<ComputeImageBuildInspectResponse>;
+  streamLogs(request: ComputeImageBuildLogsRequest): Promise<ComputeImageBuildLogsResponse>;
+  cancelBuild(request: ComputeImageBuildIdRequest): Promise<ComputeImageBuildActionResponse>;
+  cleanup(request: ComputeImageBuildIdRequest): Promise<ComputeImageBuildActionResponse>;
+}
+
+export const computeVerifiedBlobRecordSchema = z
+  .object({
+    digest: computeDigestSchema,
+    sizeBytes: z.number().int().min(0),
+    mediaType: z.string().min(1).max(256),
+    /** True when sizeBytes came from registry:3 HEAD or verifier byte counting (never client manifest JSON). */
+    headVerified: z.boolean().default(true),
+  })
+  .strict();
+export type ComputeVerifiedBlobRecord = z.infer<typeof computeVerifiedBlobRecordSchema>;
+
+export const computeImageVerifyPromoteRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    buildId: computeIdSchema,
+    organisationId: computeIdSchema,
+    appId: computeIdSchema.nullable(),
+    expectedOwnershipVersion: z.string().regex(/^[1-9][0-9]*$/).nullable(),
+    stagingRepository: computeRepositoryNameSchema,
+    stagingTag: computeImageTagSchema.default("candidate"),
+    targetRepository: computeRepositoryNameSchema,
+    targetTag: computeImageTagSchema,
+    /** Short-lived 1h verifier JWT minted by Control strictly for this verification & promotion. */
+    verifierToken: z.string().min(16).max(16_384),
+    maxCompressedBytes: z.number().int().min(1).max(5 * 1024 ** 3).default(5 * 1024 ** 3),
+    maxUnpackedBytes: z.number().int().min(1).max(10 * 1024 ** 3).default(10 * 1024 ** 3),
+    remainingQuotaBytes: z.number().int().min(0),
+    existingWorkspaceDigests: z.array(computeDigestSchema).max(100_000).default([]),
+  })
+  .strict();
+export type ComputeImageVerifyPromoteRequest = z.infer<typeof computeImageVerifyPromoteRequestSchema>;
+
+export const computeImageVerifyPromoteResponseSchema = z
+  .object({
+    digest: computeDigestSchema,
+    stagedTopLevelDigest: computeDigestSchema,
+    stagedManifestDigest: computeDigestSchema,
+    configDigest: computeDigestSchema,
+    mediaType: z.string().min(1).max(256),
+    compressedBytes: z.number().int().min(0),
+    unpackedBytes: z.number().int().min(0),
+    os: z.literal("linux"),
+    architecture: z.literal("amd64"),
+    blobs: z.array(computeVerifiedBlobRecordSchema).max(300),
+    promoted: z.literal(true),
+  })
+  .strict();
+export type ComputeImageVerifyPromoteResponse = z.infer<typeof computeImageVerifyPromoteResponseSchema>;
+
+export const computeImageVerifyDirectRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    repository: computeRepositoryNameSchema,
+    reference: z.string().min(1).max(256),
+    verifierToken: z.string().min(16).max(16_384),
+    maxCompressedBytes: z.number().int().min(1).max(5 * 1024 ** 3).default(5 * 1024 ** 3),
+    maxUnpackedBytes: z.number().int().min(1).max(10 * 1024 ** 3).default(10 * 1024 ** 3),
+  })
+  .strict();
+export type ComputeImageVerifyDirectRequest = z.infer<typeof computeImageVerifyDirectRequestSchema>;
+
+export const computeImageVerifyDirectResponseSchema = z
+  .object({
+    digest: computeDigestSchema,
+    /** Top-level OCI image index / manifest list digest when the verified reference resolved through an index. */
+    indexDigest: computeDigestSchema.nullable().optional(),
+    configDigest: computeDigestSchema,
+    mediaType: z.string().min(1).max(256),
+    compressedBytes: z.number().int().min(0),
+    unpackedBytes: z.number().int().min(0),
+    os: z.literal("linux"),
+    architecture: z.literal("amd64"),
+    blobs: z.array(computeVerifiedBlobRecordSchema).max(300),
+  })
+  .strict();
+export type ComputeImageVerifyDirectResponse = z.infer<typeof computeImageVerifyDirectResponseSchema>;
+
+export const computeImageRetainExternalRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    sourceReference: computeImageReferenceSchema,
+    /** Exact target repository (`oc-retained/<sha256>`) matching the non-wildcard verifier JWT grant. */
+    retainedRepository: computeRepositoryNameSchema,
+    pinTag: computeImageTagSchema,
+    registryAuthorization: computeRegistryAuthorizationSchema.optional(),
+    verifierToken: z.string().min(16).max(16_384),
+    allowedRegistryHosts: z.array(computeRegistryHostSchema).min(1).max(100),
+    maxCompressedBytes: z.number().int().min(1).max(5 * 1024 ** 3).default(5 * 1024 ** 3),
+    maxUnpackedBytes: z.number().int().min(1).max(10 * 1024 ** 3).default(10 * 1024 ** 3),
+    remainingQuotaBytes: z.number().int().min(0).optional(),
+    existingWorkspaceDigests: z.array(computeDigestSchema).max(100_000).default([]),
+  })
+  .strict();
+export type ComputeImageRetainExternalRequest = z.infer<typeof computeImageRetainExternalRequestSchema>;
+
+export const computeImageRetainExternalResponseSchema = computeImageVerifyDirectResponseSchema.extend({
+  retainedRepository: computeRepositoryNameSchema,
+  pinTag: computeImageTagSchema,
+});
+export type ComputeImageRetainExternalResponse = z.infer<typeof computeImageRetainExternalResponseSchema>;
+
+export const computeImagePinTagRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    repository: computeRepositoryNameSchema,
+    digest: computeDigestSchema,
+    pinTag: computeImageTagSchema,
+    verifierToken: z.string().min(16).max(16_384),
+  })
+  .strict();
+export type ComputeImagePinTagRequest = z.infer<typeof computeImagePinTagRequestSchema>;
+
+export const computeImageDeleteManifestRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    repository: computeRepositoryNameSchema,
+    reference: z.string().min(1).max(256),
+    verifierToken: z.string().min(16).max(16_384),
+  })
+  .strict();
+export type ComputeImageDeleteManifestRequest = z.infer<typeof computeImageDeleteManifestRequestSchema>;
+
+export const computeImageHeadBlobRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    repository: computeRepositoryNameSchema,
+    digest: computeDigestSchema,
+    verifierToken: z.string().min(16).max(16_384),
+  })
+  .strict();
+export type ComputeImageHeadBlobRequest = z.infer<typeof computeImageHeadBlobRequestSchema>;
+
+export const computeImageHeadBlobResponseSchema = z
+  .object({
+    exists: z.boolean(),
+    sizeBytes: z.number().int().min(0).nullable(),
+  })
+  .strict();
+export type ComputeImageHeadBlobResponse = z.infer<typeof computeImageHeadBlobResponseSchema>;
+
+export const computeImageVerifierOperations = {
+  verifyAndPromote: {
+    method: "POST",
+    path: "/v1/verifier/verify-promote",
+    input: computeImageVerifyPromoteRequestSchema,
+    output: computeImageVerifyPromoteResponseSchema,
+  },
+  verifyDirect: {
+    method: "POST",
+    path: "/v1/verifier/verify-direct",
+    input: computeImageVerifyDirectRequestSchema,
+    output: computeImageVerifyDirectResponseSchema,
+  },
+  retainExternal: {
+    method: "POST",
+    path: "/v1/verifier/retain-external",
+    input: computeImageRetainExternalRequestSchema,
+    output: computeImageRetainExternalResponseSchema,
+  },
+  pinTag: {
+    method: "POST",
+    path: "/v1/verifier/pin-tag",
+    input: computeImagePinTagRequestSchema,
+    output: z.object({ pinned: z.literal(true), digest: computeDigestSchema }).strict(),
+  },
+  deleteManifest: {
+    method: "POST",
+    path: "/v1/verifier/delete-manifest",
+    input: computeImageDeleteManifestRequestSchema,
+    output: z.object({ deleted: z.boolean() }).strict(),
+  },
+  headBlob: {
+    method: "POST",
+    path: "/v1/verifier/head-blob",
+    input: computeImageHeadBlobRequestSchema,
+    output: computeImageHeadBlobResponseSchema,
+  },
+} as const;
+
+export const computeRegistryGateAuthorizeRequestSchema = z
+  .object({
+    method: z.enum(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
+    repository: computeRepositoryNameSchema,
+    action: z.enum(["pull", "push", "delete"]),
+    subject: z.string().min(1).max(256),
+    role: z.enum(["member", "app_editor", "app_owner_agent", "worker", "build", "verifier"]),
+    organisationId: computeIdSchema.nullable(),
+    appId: computeIdSchema.nullable(),
+    ownershipVersion: z.string().regex(/^[1-9][0-9]*$/).nullable(),
+    buildId: computeIdSchema.nullable(),
+    mountFromRepository: computeRepositoryNameSchema.nullable().default(null),
+    mountDigest: computeDigestSchema.nullable().default(null),
+    declaredBytes: z.number().int().min(0).nullable().default(null),
+  })
+  .strict();
+export type ComputeRegistryGateAuthorizeRequest = z.infer<typeof computeRegistryGateAuthorizeRequestSchema>;
+
+export const computeRegistryGateAuthorizeResponseSchema = z
+  .object({
+    allowed: z.boolean(),
+    status: z.number().int().min(200).max(599),
+    code: z.string().max(128).optional(),
+    message: z.string().max(512).optional(),
+    organisationId: computeIdSchema.nullable().default(null),
+    remainingQuotaBytes: z.number().int().min(0).nullable().default(null),
+  })
+  .strict();
+export type ComputeRegistryGateAuthorizeResponse = z.infer<typeof computeRegistryGateAuthorizeResponseSchema>;
+
+export const computeRegistryGateRecordBlobRequestSchema = z
+  .object({
+    organisationId: computeIdSchema,
+    repository: computeRepositoryNameSchema,
+    digest: computeDigestSchema,
+    sizeBytes: z.number().int().min(0).nullable(),
+    mediaType: z.string().min(1).max(256).default("application/octet-stream"),
+    headVerified: z.boolean(),
+    declaredBytes: z.number().int().min(0).nullable().default(null),
+  })
+  .strict();
+export type ComputeRegistryGateRecordBlobRequest = z.infer<typeof computeRegistryGateRecordBlobRequestSchema>;
+
+export const computeRegistryGateCommitManifestRequestSchema = z
+  .object({
+    organisationId: computeIdSchema,
+    appId: computeIdSchema.nullable(),
+    repository: computeRepositoryNameSchema,
+    reference: z.string().min(1).max(256),
+    digest: computeDigestSchema,
+    mediaType: z.string().min(1).max(256),
+    configDigest: computeDigestSchema.nullable(),
+    blobs: z.array(computeVerifiedBlobRecordSchema).max(2_000),
+    childManifestDigests: z.array(computeDigestSchema).max(256).default([]),
+    updatedBy: z.string().min(1).max(256),
+    buildId: computeIdSchema.nullable().default(null),
+    verified: z.boolean().default(false),
+    unpackedBytes: z.number().int().min(0).default(0),
+    os: z.string().max(64).nullable().default(null),
+    architecture: z.string().max(64).nullable().default(null),
+  })
+  .strict();
+export type ComputeRegistryGateCommitManifestRequest = z.infer<typeof computeRegistryGateCommitManifestRequestSchema>;
+
+export const computeRegistryGateBuildControlRequestSchema = z
+  .object({
+    buildId: computeIdSchema,
+    status: z.enum(["verifying", "succeeded", "failed", "cancelled", "expired"]),
+  })
+  .strict();
+export type ComputeRegistryGateBuildControlRequest = z.infer<typeof computeRegistryGateBuildControlRequestSchema>;
+
+export const computeRegistryGateRollbackManifestRequestSchema = z
+  .object({
+    organisationId: computeIdSchema,
+    repository: computeRepositoryNameSchema,
+    digest: computeDigestSchema,
+  })
+  .strict();
+export type ComputeRegistryGateRollbackManifestRequest = z.infer<
+  typeof computeRegistryGateRollbackManifestRequestSchema
+>;

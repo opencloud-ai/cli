@@ -7,7 +7,7 @@ import {
   computePayerSettingsUpdateSchema, computePayerUsageSchema, computeScaleRequestSchema,
   computeWorkloadSchema, computeWorkloadsPageSchema,
   computeWorkloadListQuerySchema, computeEventListQuerySchema, containerRegistryCreateSchema, containerRegistrySchema,
-  computePriceVersionSchema,
+  computePriceVersionSchema, computeVolumesPageSchema, computeVolumeDeleteReceiptSchema,
 } from "./containers.js";
 
 function op<I extends z.ZodType, O extends z.ZodType>(definition: ControlPlaneOperation<I, O>) { return definition; }
@@ -21,6 +21,7 @@ const dev = app.extend({ sessionId: z.uuid() });
 function workloadOperations<Shape extends z.ZodRawShape>(path: z.ZodObject<Shape>, prefix: string, toolPrefix: string) {
   const workload = path.extend({ name: containerNameSchema });
   const execution = path.extend({ executionId: z.uuid() });
+  const volume = path.extend({ volumeId: z.uuid() });
   const read = { auth: "bearer" as const, scopes: ["app:observe"], idempotency: "none" as const };
   const write = { auth: "bearer" as const, scopes: ["app:configure"], idempotency: "required" as const };
   return {
@@ -35,6 +36,8 @@ function workloadOperations<Shape extends z.ZodRawShape>(path: z.ZodObject<Shape
     restart: op({ ...write, method: "POST", path: `${prefix}/containers/{name}/restart`, summary: "Restart a service or worker", description: "Durably replace service or worker instances with the expected control generation. Jobs reject this action; job cancellation and explicit submission are separate.", input: workload.extend({ body: computeControlRequestSchema }), bodyKey: "body", output: computeControlReceiptSchema, mcp: tool(`restart_${toolPrefix}container`, "Restart a service or worker", false) }),
     scale: op({ ...write, method: "PUT", path: `${prefix}/containers/{name}/scale`, summary: "Set a worker replica override", description: "Compare the control generation and set fixed worker replicas within the manifest ceiling. The visible override resets at the next deployment and never changes a budget.", input: workload.extend({ body: computeScaleRequestSchema }), bodyKey: "body", output: computeControlReceiptSchema, mcp: tool(`scale_${toolPrefix}container`, "Set a worker replica override", false) }),
     events: op({ ...read, method: "GET", path: `${prefix}/containers/{name}/events`, summary: "Read container lifecycle events", description: "Read a bounded safe event timeline. Reads do not change state, acknowledge outcomes or resolve alerts.", input: workload.extend({ query: computeEventListQuerySchema.optional() }), queryKey: "query", output: computeEventsPageSchema, mcp: tool(`list_${toolPrefix}container_events`, "Read container lifecycle events", true) }),
+    listVolumes: op({ ...read, method: "GET", path: `${prefix}/container-volumes`, summary: "List container persistent volumes", description: "Read persistent volumes in this exact app environment, including size, attachment, missing-host status and deletability.", input: path, output: computeVolumesPageSchema, mcp: tool(`list_${toolPrefix}container_volumes`, "List container persistent volumes", true) }),
+    deleteVolume: op({ ...write, method: "DELETE", path: `${prefix}/container-volumes/{volumeId}`, summary: "Delete a container persistent volume", description: "Permanently delete a detached, paused or lost persistent volume under the Idempotency-Key header. Rolling back to an earlier release declaring the volume will provision a fresh empty volume.", input: volume, output: computeVolumeDeleteReceiptSchema, mcp: tool(`delete_${toolPrefix}container_volume`, "Delete a container persistent volume", false) }),
   };
 }
 const production = workloadOperations(app, "/v1/apps/{appId}", "");
@@ -61,6 +64,8 @@ export const computeControlPlaneOperations = {
   restartContainer: production.restart,
   scaleContainer: production.scale,
   listContainerEvents: production.events,
+  listContainerVolumes: production.listVolumes,
+  deleteContainerVolume: production.deleteVolume,
   listDevContainers: development.list,
   getDevContainer: development.get,
   submitDevContainerJob: development.submit,
@@ -72,6 +77,8 @@ export const computeControlPlaneOperations = {
   restartDevContainer: development.restart,
   scaleDevContainer: development.scale,
   listDevContainerEvents: development.events,
+  listDevContainerVolumes: development.listVolumes,
+  deleteDevContainerVolume: development.deleteVolume,
   getComputeSettings: op({ ...payer, method: "GET", path: "/v1/billing/compute", summary: "Read compute payer settings", description: "Resolve the signed-in person's current payer (or named workspaceId when the account belongs to multiple workspaces). Only the personal payer or organisation administrator may manage compute; app administration alone grants no billing authority.", input: z.object({ query: payerWorkspaceQuery.optional() }).strict(), queryKey: "query", output: computePayerSettingsSchema, idempotency: "none" }),
   updateComputeSettings: op({ ...payer, method: "PUT", path: "/v1/billing/compute", summary: "Update compute payer settings", description: "Enable or disable already-configured compute and update separate monthly/daily net spending limits under current payer administration. Prior usage and commitments remain.", input: z.object({ query: payerWorkspaceQuery.optional(), body: computePayerSettingsUpdateSchema }).strict(), queryKey: "query", bodyKey: "body", output: computePayerSettingsSchema, idempotency: "required" }),
   getComputePayerUsage: op({ ...payer, method: "GET", path: "/v1/billing/compute/usage", summary: "Read compute payer usage", description: "Read authoritative production and development quantities, costs, credits and outstanding reservations for the current authorized payer.", input: z.object({ query: payerRange }).strict(), queryKey: "query", output: computePayerUsageSchema, idempotency: "none" }),

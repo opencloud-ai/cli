@@ -1,5 +1,34 @@
 # Changelog
 
+## 3.24.0
+
+- Added full support for container persistent volumes (ADR 0008):
+  - Updated vendored manifest and compute contracts (`@opencloud/contracts` and
+    `@opencloud/compute-protocol`) so `opencloud.yaml` accepts `volumes`
+    (`name`, `mountPath`, `sizeGiB` in `{1, 2, 5, 10, 20, 50}`) on
+    single-instance `service` (`scaling.maxInstances: 1`) and `worker`
+    (`maxReplicas: 1`) containers, `opencloud containers list|get` parses
+    volume metadata, and installation capability checks recognize
+    `persistentVolumes`, `imageRegistry`, and `imageBuilds`.
+  - Added production volume commands: `opencloud containers volumes list <app-id>`
+    and `opencloud containers volumes delete <app-id> <volume-id>`.
+  - Added development volume commands: `opencloud app dev containers volumes list <directory>`
+    and `opencloud app dev containers volumes delete <directory> <volume-id>`.
+- Added customer container image registry and microVM Dockerfile build commands
+  (`opencloud images`):
+  - `opencloud images list` (`--app` or `--workspace` / pinned workspace)
+  - `opencloud images build <directory>` (`--name`, `--tag`, `--file`,
+    `--build-arg`, `--app` or `--workspace`, `--no-wait`, `--timeout`) — packs
+    the local context honoring `.dockerignore`, sends inline base64 `.tar.gz`
+    when `<= 24 MiB` or streams via `PUT .../context` up to `100 MiB`, and
+    polls to completion returning the verified immutable `imageDigest`.
+  - `opencloud images builds`, `opencloud images build-get <build-id>`,
+    `opencloud images build-logs <build-id>`, `opencloud images build-cancel <build-id>`,
+    and `opencloud images delete <repository> <tag>`.
+  - `opencloud images login` (mints a revocable workspace registry token and
+    pipes its secret over stdin to `docker login --password-stdin`) and
+    `opencloud images tokens list|create|revoke`.
+
 ## 3.23.1
 
 - Forward the active workspace pin (`--workspace`, `OPENCLOUD_WORKSPACE`, or

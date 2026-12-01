@@ -97,6 +97,13 @@ import {
 } from "./integrations.js";
 import { backgroundJobPath, backgroundJobsQuery } from "./jobs.js";
 import { computeInput, computeJson, computeKey, computeLogBody, computeQuery, controlGeneration, workerReplicas } from "./compute.js";
+import {
+  IMAGE_BUILD_INLINE_MAX_COMPRESSED_BYTES,
+  packImageBuildContext,
+  parseImageBuildArgs,
+  pollImageBuild,
+  runDockerLogin,
+} from "./images.js";
 import { devNotificationCaptureLimit, notificationHistoryQuery } from "./notifications.js";
 import {
   deleteSession,
@@ -170,6 +177,7 @@ import {
   parseBoundedNumber,
   parseCommaList,
   isDefiniteRefusal,
+  parseDecimalInteger,
   persistCredentialToken,
   secretFromStdin,
   structuredCliError,
@@ -182,7 +190,7 @@ import { hintOf, withHint } from "./cli-contract-error.js";
 import { brandCliError, brandText, commandName } from "./brand.js";
 import { asksForVersion } from "./version-request.js";
 
-const CLI_VERSION = "3.23.1";
+const CLI_VERSION = "3.24.0";
 setCliVersion(CLI_VERSION);
 
 const program = new Command()
@@ -7764,6 +7772,414 @@ containerRegistry.command("remove").argument("<app-id>").argument("<connection-i
       commandId: "opencloud containers registry remove", appId: input.appId, settleRefusals: true,
       safeScope: input, safeRequest: { action: "revoke-registry" }, explicitIdempotencyKey: key,
     }, (control, idempotencyKey) => control.call("deleteContainerRegistry", input, { idempotencyKey }));
+  });
+
+const containerVolumes = containers.command("volumes")
+  .description("Inspect and delete persistent volumes attached to production containers");
+
+containerVolumes
+  .command("list")
+  .description("List persistent volumes for an app")
+  .argument("<app-id>")
+  .action(async (appId) => {
+    const input = computeInput("listContainerVolumes", { appId: String(appId) });
+    output(await client().call("listContainerVolumes", input));
+  });
+
+containerVolumes
+  .command("delete")
+  .description("Permanently delete a detached, paused, or lost persistent volume")
+  .argument("<app-id>")
+  .argument("<volume-id>")
+  .option("--idempotency-key <key>")
+  .action(async (appId, volumeId, options) => {
+    const input = computeInput("deleteContainerVolume", { appId: String(appId), volumeId: String(volumeId) });
+    const key = computeKey(options.idempotencyKey);
+    await outputReplayMutation({
+      commandId: "opencloud containers volumes delete", appId: input.appId, settleRefusals: true,
+      safeScope: input, safeRequest: { action: "delete-volume" }, explicitIdempotencyKey: key,
+    }, (control, idempotencyKey) => control.call("deleteContainerVolume", input, { idempotencyKey }));
+  });
+
+const devContainerVolumes = devContainers.command("volumes")
+  .description("Inspect and delete persistent volumes in the saved development session");
+
+devContainerVolumes
+  .command("list")
+  .description("List persistent volumes in the saved development session")
+  .argument("<directory>")
+  .action(async (directory) => {
+    const sourceRoot = callerPath(directory);
+    const state = await requireDevState(sourceRoot);
+    const input = computeInput("listDevContainerVolumes", { appId: state.appId, sessionId: state.sessionId });
+    output(await client(sourceRoot).call("listDevContainerVolumes", input));
+  });
+
+devContainerVolumes
+  .command("delete")
+  .description("Permanently delete a detached, paused, or lost development persistent volume")
+  .argument("<directory>")
+  .argument("<volume-id>")
+  .option("--idempotency-key <key>")
+  .action(async (directory, volumeId, options) => {
+    const sourceRoot = callerPath(directory);
+    const state = await requireDevState(sourceRoot);
+    const input = computeInput("deleteDevContainerVolume", {
+      appId: state.appId,
+      sessionId: state.sessionId,
+      volumeId: String(volumeId),
+    });
+    const key = computeKey(options.idempotencyKey);
+    await outputReplayMutation({
+      commandId: "opencloud app dev containers volumes delete", appId: state.appId, settleRefusals: true,
+      safeScope: input, safeRequest: { action: "delete-dev-volume" }, explicitIdempotencyKey: key, cwd: sourceRoot,
+    }, (control, idempotencyKey) => control.call("deleteDevContainerVolume", input, { idempotencyKey }));
+  });
+
+function resolveImageTarget(options: { app?: string; workspace?: string }):
+  | { kind: "app"; appId: string }
+  | { kind: "workspace"; workspaceId: string } {
+  if (options.app && options.workspace) {
+    throw callerFailure(new CliContractError("CONFLICTING_TARGET", "Pass either --app or --workspace, not both"));
+  }
+  if (options.app) {
+    return { kind: "app", appId: String(options.app) };
+  }
+  const pinned = effectiveWorkspacePin({ flagValue: options.workspace });
+  if (!pinned) {
+    throw callerFailure(
+      new CliContractError(
+        "TARGET_REQUIRED",
+        "Pass --app <app-id> or --workspace <workspace-id> (or pin a workspace with opencloud workspace use <id>)",
+      ),
+    );
+  }
+  return { kind: "workspace", workspaceId: pinned.workspaceId };
+}
+
+function resolveWorkspaceImageScope(options: { workspace?: string }): string {
+  const pinned = effectiveWorkspacePin({ flagValue: options.workspace });
+  if (!pinned) {
+    throw callerFailure(
+      new CliContractError(
+        "WORKSPACE_REQUIRED",
+        "Pass --workspace <workspace-id> or pin a default workspace with opencloud workspace use <id>",
+      ),
+    );
+  }
+  return pinned.workspaceId;
+}
+
+const images = program.command("images")
+  .description("Build, inspect, and manage custom container images hosted on OpenCloud");
+
+images
+  .command("list")
+  .description("List hosted container image repositories, tags, verified digests, and storage quota")
+  .option("--app <app-id>", "app UUID (uses the app-scoped apps/<appId>/* namespace)")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .action(async (options) => {
+    const target = resolveImageTarget(options);
+    if (target.kind === "app") {
+      const input = computeInput("listContainerImages", { appId: target.appId });
+      output(await client().call("listContainerImages", input));
+      return;
+    }
+    const input = computeInput("listWorkspaceImages", { workspaceId: target.workspaceId });
+    output(await (await managementClient()).call("listWorkspaceImages", input));
+  });
+
+images
+  .command("delete")
+  .description("Delete a hosted container image tag (active release pins remain protected)")
+  .argument("<repository>", "repository path within the selected namespace (for example apps/<appId>/worker or w-<hex>/worker)")
+  .argument("<tag>", "image tag to remove")
+  .option("--app <app-id>", "app UUID (uses the app-scoped apps/<appId>/* namespace)")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .option("--idempotency-key <key>")
+  .action(async (repository, tag, options) => {
+    const target = resolveImageTarget(options);
+    if (target.kind === "app") {
+      const input = computeInput("deleteContainerImageTag", {
+        appId: target.appId,
+        body: { repository: String(repository), tag: String(tag) },
+      });
+      const key = computeKey(options.idempotencyKey);
+      await outputReplayMutation({
+        commandId: "opencloud images delete", appId: input.appId, settleRefusals: true,
+        safeScope: { appId: input.appId, repository: input.body.repository, tag: input.body.tag },
+        safeRequest: { action: "delete-image-tag" },
+        explicitIdempotencyKey: key,
+      }, (control) => control.call("deleteContainerImageTag", input));
+      return;
+    }
+    const input = computeInput("deleteWorkspaceImageTag", {
+      workspaceId: target.workspaceId,
+      body: { repository: String(repository), tag: String(tag) },
+    });
+    output(await (await managementClient()).call("deleteWorkspaceImageTag", input));
+  });
+
+images
+  .command("build")
+  .description("Build a Linux amd64 container image on OpenCloud from a local Dockerfile and context directory")
+  .argument("<directory>", "build context directory containing the Dockerfile")
+  .requiredOption("--name <name>", "image name within the selected namespace (lowercase segments)")
+  .option("--tag <tag>", "image tag", "latest")
+  .option("--file <dockerfile>", "Dockerfile path relative to <directory>", "Dockerfile")
+  .option("--build-arg <KEY=VALUE>", "build argument (repeatable, at most 32)", collectOption, [])
+  .option("--app <app-id>", "app UUID (builds into cr.<domain>/apps/<appId>/<name>:<tag>)")
+  .option("--workspace <workspace-id>", "workspace UUID (builds into cr.<domain>/w-<hex>/<name>:<tag>)")
+  .option("--idempotency-key <key>", "stable idempotency key for this build request")
+  .option("--no-wait", "return immediately after admission and context upload without polling for completion")
+  .option("--timeout <seconds>", "maximum seconds to wait for build completion", "1200")
+  .action(async (directory, options) => {
+    const target = resolveImageTarget(options);
+    const sourceRoot = callerPath(directory);
+    const buildArgs = parseImageBuildArgs(options.buildArg ?? []);
+    const timeoutSeconds = parseDecimalInteger(options.timeout, "--timeout", 5, 7200);
+    const key = computeKey(options.idempotencyKey);
+    const packed = await packImageBuildContext(sourceRoot, String(options.file));
+    try {
+      const inlineContext = packed.compressedBytes <= IMAGE_BUILD_INLINE_MAX_COMPRESSED_BYTES
+        ? (await readFile(packed.archivePath)).toString("base64")
+        : undefined;
+      const baseBody = {
+        name: String(options.name),
+        tag: String(options.tag),
+        dockerfilePath: String(options.file),
+        ...(Object.keys(buildArgs).length > 0 ? { buildArgs } : {}),
+        ...(inlineContext !== undefined ? { contextTarGzBase64: inlineContext } : {}),
+      };
+      let completedBuild;
+      if (target.kind === "app") {
+        const input = computeInput("buildContainerImage", { appId: target.appId, body: baseBody });
+        let admittedBuildId: string | null = null;
+        await outputReplayMutation(
+          {
+            commandId: "opencloud images build",
+            appId: input.appId,
+            settleRefusals: true,
+            safeScope: { appId: input.appId, name: input.body.name, tag: input.body.tag, dockerfilePath: input.body.dockerfilePath },
+            safeRequest: { action: "build-image", compressedBytes: packed.compressedBytes, fileCount: packed.fileCount },
+            explicitIdempotencyKey: key,
+          },
+          async (control, idempotencyKey) => {
+            let build = await control.call("buildContainerImage", input, { idempotencyKey, timeoutMs: packageTimeoutMs });
+            if (inlineContext === undefined && build.status === "awaiting_context") {
+              const uploaded = await control.uploadFile(
+                "PUT",
+                `/v1/apps/${encoded(input.appId)}/images/builds/${encoded(build.id)}/context`,
+                packed.archivePath,
+                { contentType: "application/gzip", timeoutMs: packageTimeoutMs },
+              );
+              build = computeInput("getContainerImageBuild", { appId: input.appId, buildId: build.id })
+                ? (uploaded && typeof uploaded === "object" && "status" in uploaded ? uploaded as typeof build : await control.call("getContainerImageBuild", { appId: input.appId, buildId: build.id }))
+                : build;
+            }
+            admittedBuildId = build.id;
+            if (options.wait !== false) {
+              build = await pollImageBuild(
+                () => control.call("getContainerImageBuild", { appId: input.appId, buildId: build.id }),
+                { timeoutMs: timeoutSeconds * 1_000 },
+              );
+            }
+            completedBuild = build;
+            return build;
+          },
+          (build) => build,
+        );
+        if (options.wait !== false && completedBuild && (completedBuild as { status: string }).status !== "succeeded") {
+          const failed = completedBuild as { id: string; status: string; errorCode?: string | null; errorMessage?: string | null };
+          throw new CliContractError(
+            failed.errorCode ?? "IMAGE_BUILD_FAILED",
+            failed.errorMessage ?? `Container image build ${admittedBuildId ?? failed.id} ended with status ${failed.status}`,
+            { details: { buildId: failed.id, status: failed.status } },
+          );
+        }
+        return;
+      }
+
+      const input = computeInput("createWorkspaceImageBuild", { workspaceId: target.workspaceId, body: baseBody });
+      const control = await managementClient();
+      let build = await control.call("createWorkspaceImageBuild", input, {
+        idempotencyKey: key ?? randomUUID(),
+        timeoutMs: packageTimeoutMs,
+      });
+      if (inlineContext === undefined && build.status === "awaiting_context") {
+        await control.uploadFile(
+          "PUT",
+          `/v1/workspaces/${encoded(input.workspaceId)}/images/builds/${encoded(build.id)}/context`,
+          packed.archivePath,
+          { contentType: "application/gzip", timeoutMs: packageTimeoutMs },
+        );
+        build = await control.call("getWorkspaceImageBuild", { workspaceId: input.workspaceId, buildId: build.id });
+      }
+      if (options.wait !== false) {
+        build = await pollImageBuild(
+          () => control.call("getWorkspaceImageBuild", { workspaceId: input.workspaceId, buildId: build.id }),
+          { timeoutMs: timeoutSeconds * 1_000 },
+        );
+      }
+      output(build);
+      if (options.wait !== false && build.status !== "succeeded") {
+        throw new CliContractError(
+          build.errorCode ?? "IMAGE_BUILD_FAILED",
+          build.errorMessage ?? `Workspace container image build ${build.id} ended with status ${build.status}`,
+          { details: { buildId: build.id, status: build.status } },
+        );
+      }
+    } finally {
+      await packed.cleanup();
+    }
+  });
+
+images
+  .command("builds")
+  .description("List recent container image builds")
+  .option("--app <app-id>", "app UUID")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .action(async (options) => {
+    const target = resolveImageTarget(options);
+    if (target.kind === "app") {
+      const input = computeInput("listContainerImageBuilds", { appId: target.appId });
+      output(await client().call("listContainerImageBuilds", input));
+      return;
+    }
+    const input = computeInput("listWorkspaceImageBuilds", { workspaceId: target.workspaceId });
+    output(await (await managementClient()).call("listWorkspaceImageBuilds", input));
+  });
+
+images
+  .command("build-get")
+  .description("Inspect a container image build's status, verified imageDigest, and log tail")
+  .argument("<build-id>")
+  .option("--app <app-id>", "app UUID")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .action(async (buildId, options) => {
+    const target = resolveImageTarget(options);
+    if (target.kind === "app") {
+      const input = computeInput("getContainerImageBuild", { appId: target.appId, buildId: String(buildId) });
+      output(await client().call("getContainerImageBuild", input));
+      return;
+    }
+    const input = computeInput("getWorkspaceImageBuild", { workspaceId: target.workspaceId, buildId: String(buildId) });
+    output(await (await managementClient()).call("getWorkspaceImageBuild", input));
+  });
+
+images
+  .command("build-logs")
+  .description("Read the rolling log tail of a container image build")
+  .argument("<build-id>")
+  .option("--app <app-id>", "app UUID")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .action(async (buildId, options) => {
+    const target = resolveImageTarget(options);
+    if (target.kind === "app") {
+      const input = computeInput("getContainerImageBuildLogs", { appId: target.appId, buildId: String(buildId) });
+      output(await client().call("getContainerImageBuildLogs", input));
+      return;
+    }
+    const input = computeInput("getWorkspaceImageBuildLogs", { workspaceId: target.workspaceId, buildId: String(buildId) });
+    output(await (await managementClient()).call("getWorkspaceImageBuildLogs", input));
+  });
+
+images
+  .command("build-cancel")
+  .description("Cancel a queued or running container image build")
+  .argument("<build-id>")
+  .option("--app <app-id>", "app UUID")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .option("--idempotency-key <key>")
+  .action(async (buildId, options) => {
+    const target = resolveImageTarget(options);
+    const key = computeKey(options.idempotencyKey);
+    if (target.kind === "app") {
+      const input = computeInput("cancelContainerImageBuild", { appId: target.appId, buildId: String(buildId) });
+      await outputReplayMutation({
+        commandId: "opencloud images build-cancel", appId: input.appId, settleRefusals: true,
+        safeScope: input, safeRequest: { action: "cancel-image-build" }, explicitIdempotencyKey: key,
+      }, (control, idempotencyKey) => control.call("cancelContainerImageBuild", input, { idempotencyKey }));
+      return;
+    }
+    const input = computeInput("cancelWorkspaceImageBuild", { workspaceId: target.workspaceId, buildId: String(buildId) });
+    output(await (await managementClient()).call("cancelWorkspaceImageBuild", input, { idempotencyKey: key ?? randomUUID() }));
+  });
+
+images
+  .command("login")
+  .description("Mint a revocable workspace registry token and authenticate the local docker CLI via stdin")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .option("--name <name>", "registry token name", "cli-docker-login")
+  .option("--scope <scope>", "token scope: pull or pull,push", "pull,push")
+  .option("--expires-in-days <days>", "token expiry in days (1-365)", "30")
+  .action(async (options) => {
+    const workspaceId = resolveWorkspaceImageScope(options);
+    const expiresInDays = parseDecimalInteger(options.expiresInDays, "--expires-in-days", 1, 365);
+    const input = computeInput("createWorkspaceRegistryToken", {
+      workspaceId,
+      body: { name: String(options.name), scope: String(options.scope), expiresInDays },
+    });
+    const created = await (await managementClient()).call("createWorkspaceRegistryToken", input);
+    invocation.privateValues = [...invocation.privateValues, created.secret];
+    const registryHost = created.registryHost;
+    if (!registryHost) {
+      throw new CliContractError(
+        "REGISTRY_HOST_UNAVAILABLE",
+        "OpenCloud did not return a registryHost for docker login.",
+      );
+    }
+    await runDockerLogin(registryHost, created.username, created.secret);
+    output({
+      loggedIn: true,
+      workspaceId,
+      registryHost,
+      username: created.username,
+      token: created.token,
+    });
+  });
+
+const imageTokens = images.command("tokens")
+  .description("Manage revocable workspace container registry tokens");
+
+imageTokens
+  .command("list")
+  .description("List workspace registry tokens without returning secret values")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .action(async (options) => {
+    const workspaceId = resolveWorkspaceImageScope(options);
+    const input = computeInput("listWorkspaceRegistryTokens", { workspaceId });
+    output(await (await managementClient()).call("listWorkspaceRegistryTokens", input));
+  });
+
+imageTokens
+  .command("create")
+  .description("Create a revocable workspace registry token (secret is returned once)")
+  .requiredOption("--name <name>", "descriptive token name")
+  .option("--scope <scope>", "token scope: pull or pull,push", "pull,push")
+  .option("--expires-in-days <days>", "token expiry in days (1-365)", "90")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .action(async (options) => {
+    const workspaceId = resolveWorkspaceImageScope(options);
+    const expiresInDays = parseDecimalInteger(options.expiresInDays, "--expires-in-days", 1, 365);
+    const input = computeInput("createWorkspaceRegistryToken", {
+      workspaceId,
+      body: { name: String(options.name), scope: String(options.scope), expiresInDays },
+    });
+    const created = await (await managementClient()).call("createWorkspaceRegistryToken", input);
+    invocation.privateValues = [...invocation.privateValues, created.secret];
+    output(created);
+  });
+
+imageTokens
+  .command("revoke")
+  .description("Immediately revoke a workspace registry token")
+  .argument("<token-id>")
+  .option("--workspace <workspace-id>", "workspace UUID (defaults to OPENCLOUD_WORKSPACE or opencloud workspace use)")
+  .action(async (tokenId, options) => {
+    const workspaceId = resolveWorkspaceImageScope(options);
+    const input = computeInput("revokeWorkspaceRegistryToken", { workspaceId, tokenId: String(tokenId) });
+    output(await (await managementClient()).call("revokeWorkspaceRegistryToken", input));
   });
 
 

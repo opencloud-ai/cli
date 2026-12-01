@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { computeControlPlaneOperations } from "./compute-control-plane.js";
+import { computeImageControlPlaneOperations } from "./compute-images.js";
 export * from "./containers.js";
+export * from "./compute-images.js";
 export * from "./compute-files.js";
 import { computeUsageSchema } from "./containers.js";
 import { computeFeedEventSchema, computeLogCoordinatesSchema, computeLogFilterFields, computeLogObservationSchema, computeSourceFreshnessSetSchema } from "./compute-observation.js";
@@ -1795,6 +1797,7 @@ export const workspaceCapacityOutputSchema = z.object({
 
 export const controlPlaneOperations = {
   ...computeControlPlaneOperations,
+  ...computeImageControlPlaneOperations,
   getAppCapabilities: operation({
     method: "GET", path: "/v1/apps/{appId}/capabilities",
     summary: "Read current app capabilities", description: "Read canonical server actions for the current app actor.",

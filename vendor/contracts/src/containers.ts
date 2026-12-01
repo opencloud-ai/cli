@@ -17,14 +17,25 @@ import {
   computeProbeSchema,
   computeResourceAllocationSchema,
   computeTimestampSchema,
+  computeVolumeMountPathSchema,
+  computeVolumeSizeGiBSchema,
+  volumeMaxInodes,
   type ComputeResourceAllocation,
 } from "@opencloud/compute-protocol";
 import { customMetricNameSchema, customMetricMeasurementSchema, customMetricDimensionsSchema } from "./api-core.js";
 import { computeInstanceDiagnosticsSchema } from "./compute-observation.js";
 
-export { computeEnvironmentBindingSchema, computeKindSchema, computeNameSchema, computeInstanceStateSchema };
+export { computeEnvironmentBindingSchema, computeKindSchema, computeNameSchema, computeInstanceStateSchema, volumeMaxInodes };
 export const containerNameSchema = computeNameSchema;
 export const containerKindSchema = computeKindSchema;
+export const containerVolumeSizeGiBSchema = computeVolumeSizeGiBSchema;
+export const containerVolumeMountPathSchema = computeVolumeMountPathSchema;
+export const containerVolumeSchema = z.object({
+  name: containerNameSchema,
+  mountPath: containerVolumeMountPathSchema,
+  sizeGiB: containerVolumeSizeGiBSchema,
+}).strict();
+export type ContainerVolume = z.infer<typeof containerVolumeSchema>;
 export const containerResourcesSchema = z.object({
   cpu: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(8)]).default(1),
   memoryGiB: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(8), z.literal(16), z.literal(32)]).default(2),
@@ -101,8 +112,8 @@ export const containerWorkerPolicySchema = containerWorkerPolicyInputSchema
   .refine(value => value.replicas <= value.maxReplicas, "replicas must not exceed maxReplicas");
 export const containerDefinitionSchema = z.discriminatedUnion("kind", [
   z.object({ ...containerCommonFields, kind: z.literal("job"), job: containerJobPolicySchema }).strict(),
-  z.object({ ...containerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema }).strict(),
-  z.object({ ...containerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema }).strict(),
+  z.object({ ...containerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema, volumes: z.array(containerVolumeSchema).min(1).max(1).optional() }).strict(),
+  z.object({ ...containerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema, volumes: z.array(containerVolumeSchema).min(1).max(1).optional() }).strict(),
 ]).superRefine((definition, context) => {
   for (const name of Object.keys(definition.secrets)) {
     if (Object.hasOwn(definition.env, name)) context.addIssue({ code: "custom", path: ["secrets", name], message: "An environment name cannot also reference a secret" });
@@ -110,13 +121,28 @@ export const containerDefinitionSchema = z.discriminatedUnion("kind", [
   if (definition.kind === "job" && definition.job.outputs && definition.job.outputs.maxTotalGiB > definition.resources.scratchGiB) {
     context.addIssue({ code: "custom", path: ["job", "outputs", "maxTotalGiB"], message: "Reserved outputs must fit the scratch allocation" });
   }
+  if (definition.kind === "service" && definition.volumes?.length && definition.service.scaling.maxInstances !== 1) {
+    context.addIssue({ code: "custom", path: ["service", "scaling", "maxInstances"], message: "Services with persistent volumes must set scaling.maxInstances to 1" });
+  }
+  if (definition.kind === "worker" && definition.volumes?.length && definition.worker.maxReplicas !== 1) {
+    context.addIssue({ code: "custom", path: ["worker", "maxReplicas"], message: "Workers with persistent volumes must set maxReplicas to 1" });
+  }
   if (new TextEncoder().encode(JSON.stringify(definition)).length > 65_536) context.addIssue({ code: "custom", message: "Normalized container configuration exceeds 64 KiB" });
 });
 export const containerDefinitionsSchema = z.array(containerDefinitionSchema).max(10).superRefine((definitions, context) => {
   const seen = new Set<string>();
+  const seenVolumes = new Set<string>();
   definitions.forEach((definition, index) => {
     if (seen.has(definition.name)) context.addIssue({ code: "custom", path: [index, "name"], message: "Container names must be unique" });
     seen.add(definition.name);
+    if (definition.kind !== "job" && definition.volumes) {
+      definition.volumes.forEach((volume, volumeIndex) => {
+        if (seenVolumes.has(volume.name)) {
+          context.addIssue({ code: "custom", path: [index, "volumes", volumeIndex, "name"], message: "Persistent volume names must be unique across containers" });
+        }
+        seenVolumes.add(volume.name);
+      });
+    }
   });
 });
 export type ContainerDefinition = z.infer<typeof containerDefinitionSchema>;
@@ -270,7 +296,7 @@ export function computeRefusalPage(
   const advice = error.statusCode === 429 || error.details?.retryable === true
     ? "Please try again in a moment."
     : "Please try again later.";
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:15vh auto;padding:0 1.5rem;color:#222}p.code{font-size:.85em;color:#666}</style></head><body><h1>${title}</h1><p>${advice}</p><p class="code">${escapeRefusalHtml(error.code)} · ${escapeRefusalHtml(requestId)}</p></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${title}</title><style>:root{color-scheme:light dark;--bg:#f4f6f9;--surface:#ffffff;--inset:#eef1f6;--border:#dce1ea;--ink:#0b0e14;--muted:#525d70;--shadow:0 1px 2px rgba(11,14,20,.05),0 8px 24px rgba(11,14,20,.06)}@media (prefers-color-scheme:dark){:root{--bg:#0f1117;--surface:#161a24;--inset:#1e2330;--border:#272e3f;--ink:#f4f6fb;--muted:#a2adc2;--shadow:0 1px 2px rgba(0,0,0,.35),0 12px 32px rgba(0,0,0,.35)}}*{box-sizing:border-box}html{min-height:100%;background:var(--bg)}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:1.5rem;background:var(--bg);color:var(--ink);font:15px/1.6 Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}main{width:min(100%,28rem);padding:2rem;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:var(--shadow)}h1{margin:0 0 .5rem;font-size:1.375rem;font-weight:650;line-height:1.25;letter-spacing:-.025em}p{margin:0 0 1.25rem;color:var(--muted)}p.code{margin:0;padding:.625rem .75rem;border:1px solid var(--border);border-radius:8px;background:var(--inset);color:var(--muted);font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;line-height:1.45;overflow-wrap:anywhere}@media (max-width:480px){body{padding:1rem}main{padding:1.375rem}}</style></head><body><main><h1>${title}</h1><p>${advice}</p><p class="code">${escapeRefusalHtml(error.code)} · ${escapeRefusalHtml(requestId)}</p></main></body></html>`;
 }
 export function isExpectedComputeError(code: string): boolean {
   const parsed = computeErrorCodeSchema.safeParse(code);
@@ -362,6 +388,7 @@ export const computeWorkloadSchema = z.object({
   name: containerNameSchema, kind: containerKindSchema, revisionId: computeIdSchema,
   ...environmentFields, imageDigest: computePinnedImageSchema,
   resources: containerResourcesSchema,
+  volumes: z.array(containerVolumeSchema).min(1).max(1).optional(),
   limits: computeWorkloadLimitsSchema, hourlyEstimate: computeHourlyEstimateSchema.nullable(),
   state: computeWorkloadStateSchema, generation: z.number().int().positive(), paused: z.boolean(),
   pauseReason: z.enum(["manual", "budget", "authority", "crash_loop", "capacity", "deployment", "disabled"]).nullable(),
@@ -375,6 +402,38 @@ export const computeWorkloadSchema = z.object({
   if (value.kind !== value.limits.kind) context.addIssue({ code: "custom", path: ["limits", "kind"], message: "Limits must match workload kind" });
 });
 export type ComputeWorkload = z.infer<typeof computeWorkloadSchema>;
+export const computeVolumeStateSchema = z.enum(["active", "deleting", "deleted", "lost"]);
+export type ComputeVolumeState = z.infer<typeof computeVolumeStateSchema>;
+export const computeVolumeSchema = z.object({
+  volumeId: computeIdSchema,
+  name: containerNameSchema,
+  workloadName: containerNameSchema,
+  mountPath: containerVolumeMountPathSchema,
+  sizeGiB: containerVolumeSizeGiBSchema,
+  ...environmentFields,
+  state: computeVolumeStateSchema,
+  attachedInstanceId: computeIdSchema.nullable(),
+  referencedByActiveRevision: z.boolean(),
+  missingOnHost: z.boolean(),
+  deletable: z.boolean(),
+  createdAt: computeTimestampSchema,
+  updatedAt: computeTimestampSchema,
+  lostAt: computeTimestampSchema.nullable(),
+  deletedAt: computeTimestampSchema.nullable(),
+}).strict().superRefine(environmentIssue);
+export type ComputeVolume = z.infer<typeof computeVolumeSchema>;
+export const computeVolumesPageSchema = z.object({
+  volumes: z.array(computeVolumeSchema).max(100),
+  observedAt: computeTimestampSchema,
+}).strict();
+export type ComputeVolumesPage = z.infer<typeof computeVolumesPageSchema>;
+export const computeVolumeDeleteReceiptSchema = z.object({
+  volumeId: computeIdSchema,
+  name: containerNameSchema,
+  state: z.enum(["deleting", "deleted"]),
+  acceptedAt: computeTimestampSchema,
+}).strict();
+export type ComputeVolumeDeleteReceipt = z.infer<typeof computeVolumeDeleteReceiptSchema>;
 export const computeEventSchema = z.object({
   id: computeIdSchema, workloadName: containerNameSchema, kind: containerKindSchema,
   executionId: computeIdSchema.nullable(), instanceId: computeIdSchema.nullable(),
@@ -544,6 +603,8 @@ export type ComputePayerUsage = z.infer<typeof computePayerUsageSchema>;
 export const computeInstallationCapabilitiesSchema = z.object({
   jobs: z.boolean().default(false), services: z.boolean().default(false),
   workers: z.boolean().default(false), containerFrontend: z.boolean().default(false),
+  persistentVolumes: z.boolean().default(false),
+  imageRegistry: z.boolean().default(false), imageBuilds: z.boolean().default(false),
 }).strip();
 export type ComputeInstallationCapabilities = z.infer<typeof computeInstallationCapabilitiesSchema>;
 export function unsupportedComputeCapabilities(manifest: { containers?: readonly ContainerDefinition[]; frontend: { container?: string } | { directory: string } }, capabilities: ComputeInstallationCapabilities): string[] {
@@ -551,6 +612,9 @@ export function unsupportedComputeCapabilities(manifest: { containers?: readonly
   for (const workload of manifest.containers ?? []) {
     const key = { job: "jobs", service: "services", worker: "workers" }[workload.kind] as "jobs" | "services" | "workers";
     if (!capabilities[key]) unsupported.add(key);
+    if (workload.kind !== "job" && workload.volumes?.length && !capabilities.persistentVolumes) {
+      unsupported.add("persistentVolumes");
+    }
   }
   if ("container" in manifest.frontend && !capabilities.containerFrontend) unsupported.add("containerFrontend");
   return [...unsupported];

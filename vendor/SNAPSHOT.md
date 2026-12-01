@@ -1,5 +1,16 @@
 # Public platform snapshots
 
+## CLI 3.24.0 persistent volumes and customer container images
+
+`compute-protocol/src/index.ts` (and `index.test.ts`), `contracts/src/containers.ts`
+(and `containers.test.ts`), `contracts/src/compute-control-plane.ts`,
+`contracts/src/compute-images.ts` (and `compute-images.test.ts`), and
+`contracts/src/installation.test.ts` are verbatim snapshots from platform
+`evaluate-app-dashboard-kumo-ui` (incorporating commits `573ed13d4` persistent
+volumes v1 and `2eefafe9f` / `2197256ef` customer image registry and microVM
+builds), with `computeImageControlPlaneOperations` wired into
+`contracts/src/control-plane.ts` and re-exported from `contracts/src/index.ts`.
+
 ## CLI 3.23.1 workspace-scoped compute payer queries
 
 `contracts/src/compute-control-plane.ts` adds the optional `workspaceId` query

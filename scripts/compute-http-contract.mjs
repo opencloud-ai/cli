@@ -46,9 +46,60 @@ const failedExecution = isDev => ({ ...execution(isDev), executionId: failedExec
   startedAt: now, finishedAt: now, error: { statusCode: 422, code: "COMPUTE_EXIT_NONZERO", message: "The container process exited unsuccessfully.",
     details: { category: "execution", origin: "app", phase: "running", retryScope: "known_failed_attempt", retryable: false, billingDisposition: "confirmed_usage", exitCode: 3 } } });
 const workload = isDev => ({ name: "worker", kind: "worker", revisionId, ...environment(isDev), imageDigest: `registry.test/image@sha256:${"a".repeat(64)}`,
-  resources: { cpu: 1, memoryGiB: 2, scratchGiB: 1 }, limits: { kind: "worker", startupTimeoutSeconds: 120, worker: { replicas: 1, maxReplicas: 3, restart: "always" } },
+  resources: { cpu: 1, memoryGiB: 2, scratchGiB: 1 },
+  volumes: [{ name: "data", mountPath: "/data", sizeGiB: 5 }],
+  limits: { kind: "worker", startupTimeoutSeconds: 120, worker: { replicas: 1, maxReplicas: 1, restart: "always" } },
   hourlyEstimate: null, state: "running", generation: 3, paused: false, pauseReason: null, replicaOverride: null,
   counts: { desired: 1, starting: 0, ready: 0, running: 1, draining: 0, failed: 0 }, instances: [], error: null, usage, observedAt: now });
+const volumeId = "10000000-0000-4000-8000-000000000006";
+const buildId = "10000000-0000-4000-8000-000000000007";
+const tokenId = "10000000-0000-4000-8000-000000000008";
+const volume = isDev => ({
+  volumeId, name: "data", workloadName: "worker", mountPath: "/data", sizeGiB: 5, ...environment(isDev),
+  state: "active", attachedInstanceId: null, referencedByActiveRevision: true, missingOnHost: false, deletable: true,
+  createdAt: now, updatedAt: now, lostAt: null, deletedAt: null,
+});
+const imageCatalog = (workspaceId, forAppId) => ({
+  registryHost: "cr.example.test",
+  namespace: forAppId ? `apps/${forAppId}` : `w-${workspaceId.replace(/-/g, "").slice(0, 12)}`,
+  storedBytes: "1024",
+  quotaBytes: "1048576",
+  includedBytes: "524288",
+  repositories: [{
+    id: "10000000-0000-4000-8000-000000000009",
+    name: forAppId ? `apps/${forAppId}/worker` : `w-abc/worker`,
+    shortName: "worker",
+    kind: forAppId ? "app" : "workspace",
+    appId: forAppId ?? null,
+    manifestCount: 1,
+    createdAt: now,
+    updatedAt: now,
+    tags: [{
+      tag: "v1",
+      digest: `sha256:${"b".repeat(64)}`,
+      reference: `cr.example.test/${forAppId ? `apps/${forAppId}/worker` : "w-abc/worker"}@sha256:${"b".repeat(64)}`,
+      compressedBytes: "512",
+      unpackedBytes: "1024",
+      os: "linux",
+      architecture: "amd64",
+      verified: true,
+      verifiedAt: now,
+      pinned: false,
+      buildId,
+      updatedAt: now,
+    }],
+  }],
+});
+const imageBuild = (workspaceId, forAppId, status = "succeeded") => ({
+  id: buildId, organisationId: workspaceId, appId: forAppId ?? null,
+  targetRepository: forAppId ? `apps/${forAppId}/worker` : "w-abc/worker",
+  targetTag: "v1", dockerfilePath: "Dockerfile", status,
+  imageDigest: status === "succeeded" ? `cr.example.test/${forAppId ? `apps/${forAppId}/worker` : "w-abc/worker"}@sha256:${"b".repeat(64)}` : null,
+  contextUploadUrl: null, vcpu: 2, memoryMib: 2048, timeoutSeconds: 600, guestExitCode: status === "succeeded" ? 0 : null,
+  errorCode: null, errorMessage: null, billedVcpuSeconds: "3", logTail: "step 1 ok", logTruncated: false,
+  startedAt: now, finishedAt: status === "succeeded" ? now : null, createdAt: now, updatedAt: now,
+});
+const registryTokenSummary = { id: tokenId, name: "ci-token", tokenPrefix: "ocrt_abcd", scopes: ["pull", "push"], createdAt: now, expiresAt: "2027-01-01T00:00:00Z", lastUsedAt: null, revokedAt: null };
 const connection = { id: revisionId, name: "Registry", registryHost: "registry.test", createdAt: now, revokedAt: null };
 const price = { id: revisionId, version: 1, key: "standard", currency: "usd", taxBehavior: "exclusive", quantumSeconds: 1, minimumSeconds: 1,
   ratesMinorPerUnit: { vcpu_second: "0.00001", gib_memory_second: "0.000002", gib_scratch_second: "0.00000001" },
@@ -63,11 +114,41 @@ const server = createServer(async (request, response) => {
   const query = Object.fromEntries(url.searchParams);
   const isDev = url.pathname.includes(`/dev-sessions/${sessionId}/`);
   requests.push({ method: request.method, path: url.pathname, query, body, key: request.headers["idempotency-key"] });
-  assert.equal(request.headers.authorization, url.pathname.startsWith("/v1/billing/") ? "Bearer synthetic-account-access" : "Bearer synthetic-compute-authority");
+  assert.equal(request.headers.authorization, url.pathname.startsWith("/v1/billing/") || url.pathname.startsWith("/v1/workspaces/") ? "Bearer synthetic-account-access" : "Bearer synthetic-compute-authority");
   response.setHeader("content-type", "application/json");
   let value;
+  const wsMatch = /^\/v1\/workspaces\/([0-9a-f-]+)/.exec(url.pathname);
+  const wsId = wsMatch?.[1] ?? "20000000-0000-4000-8000-000000000001";
   if (url.pathname === "/version") {
     value = { version: "test", commit: "test", builtAt: now, releaseId: "test", contracts: { cliMutationJournal: 1 } };
+  } else if (url.pathname.endsWith("/images")) {
+    value = imageCatalog(wsId, wsMatch ? null : appId);
+  } else if (url.pathname.endsWith("/images/tags") && request.method === "DELETE") {
+    value = { deleted: true, pinned: false };
+  } else if (url.pathname.endsWith("/images/tokens") && request.method === "GET") {
+    value = { tokens: [registryTokenSummary] };
+  } else if (url.pathname.endsWith("/images/tokens") && request.method === "POST") {
+    value = { token: registryTokenSummary, secret: "ocrt_synthetic_registry_secret", registryHost: "cr.example.test", username: "opencloud" };
+  } else if (url.pathname.includes("/images/tokens/") && request.method === "DELETE") {
+    value = { revoked: true };
+  } else if (url.pathname.endsWith("/images/builds") && request.method === "GET") {
+    value = { builds: [imageBuild(wsId, wsMatch ? null : appId)] };
+  } else if (url.pathname.endsWith("/images/builds") && request.method === "POST") {
+    assert.ok(request.headers["idempotency-key"], "image build lost its idempotency key");
+    assert.ok(typeof body.contextTarGzBase64 === "string" && body.contextTarGzBase64.length > 0, "expected inline tar.gz base64 context");
+    value = imageBuild(wsId, wsMatch ? null : appId, "succeeded");
+  } else if (url.pathname.endsWith("/logs") && url.pathname.includes("/images/builds/")) {
+    value = { buildId, status: "succeeded", logs: "step 1 ok\n", truncated: false };
+  } else if (url.pathname.endsWith("/cancel") && url.pathname.includes("/images/builds/")) {
+    assert.ok(request.headers["idempotency-key"], "image build cancel lost its idempotency key");
+    value = imageBuild(wsId, wsMatch ? null : appId, "cancelled");
+  } else if (url.pathname.includes("/images/builds/")) {
+    value = imageBuild(wsId, wsMatch ? null : appId, "succeeded");
+  } else if (url.pathname.endsWith("/container-volumes") && request.method === "GET") {
+    value = { volumes: [volume(isDev)], observedAt: now };
+  } else if (url.pathname.includes("/container-volumes/") && request.method === "DELETE") {
+    assert.ok(request.headers["idempotency-key"], "volume delete lost its idempotency key");
+    value = { volumeId, name: "data", state: "deleting", acceptedAt: now };
   } else if (url.pathname === "/v1/billing/compute/prices") {
     value = { prices: [price] };
   } else if (url.pathname === "/v1/billing/compute") {
@@ -302,6 +383,46 @@ try {
   assert.equal(requests.at(-1).body.password, "synthetic-other-password");
   assert.equal((await run(["containers", "registry", "list", appId])).connections.length, 1);
   await run(["containers", "registry", "remove", appId, revisionId]);
+
+  // Persistent volume commands (production + development) and volume-backed workload responses.
+  assert.equal((await run(["containers", "get", appId, "worker"])).volumes[0].name, "data");
+  assert.equal((await run(["containers", "volumes", "list", appId])).volumes[0].volumeId, volumeId);
+  assert.equal(requests.at(-1).path, `/v1/apps/${appId}/container-volumes`);
+  assert.equal((await run(["containers", "volumes", "delete", appId, volumeId, "--idempotency-key", "vol-del-prod"])).state, "deleting");
+  assert.equal(requests.at(-1).path, `/v1/apps/${appId}/container-volumes/${volumeId}`);
+  assert.equal((await run(["app", "dev", "containers", "volumes", "list", directory])).volumes[0].developmentSessionId, sessionId);
+  assert.equal(requests.at(-1).path, `/v1/apps/${appId}/dev-sessions/${sessionId}/container-volumes`);
+  assert.equal((await run(["app", "dev", "containers", "volumes", "delete", directory, volumeId, "--idempotency-key", "vol-del-dev"])).state, "deleting");
+  assert.equal(requests.at(-1).path, `/v1/apps/${appId}/dev-sessions/${sessionId}/container-volumes/${volumeId}`);
+
+  // Customer container image registry & microVM build commands (app-scoped + workspace-scoped).
+  const imgContextDir = path.join(temporary, "image-context");
+  await mkdir(imgContextDir, { recursive: true });
+  await writeFile(path.join(imgContextDir, "Dockerfile"), "FROM alpine:3.21\nCMD [\"echo\", \"ok\"]\n");
+  assert.equal((await run(["images", "list", "--app", appId])).repositories[0].kind, "app");
+  assert.equal(requests.at(-1).path, `/v1/apps/${appId}/images`);
+  const builtAppImg = await run(["images", "build", imgContextDir, "--app", appId, "--name", "worker", "--tag", "v1", "--build-arg", "ENV=prod", "--idempotency-key", "img-build-app"]);
+  assert.equal(builtAppImg.status, "succeeded");
+  assert.ok(builtAppImg.imageDigest.startsWith(`cr.example.test/apps/${appId}/worker@sha256:`));
+  assert.equal((await run(["images", "builds", "--app", appId])).builds[0].id, buildId);
+  assert.equal((await run(["images", "build-get", buildId, "--app", appId])).id, buildId);
+  assert.equal((await run(["images", "build-logs", buildId, "--app", appId])).logs, "step 1 ok\n");
+  assert.equal((await run(["images", "build-cancel", buildId, "--app", appId, "--idempotency-key", "img-cancel-app"])).status, "cancelled");
+  assert.equal((await run(["images", "delete", `apps/${appId}/worker`, "v1", "--app", appId])).deleted, true);
+
+  const imgWsId = "20000000-0000-4000-8000-000000000001";
+  assert.equal((await run(["images", "list", "--workspace", imgWsId], 0, "", true)).repositories[0].kind, "workspace");
+  assert.equal(requests.at(-1).path, `/v1/workspaces/${imgWsId}/images`);
+  const builtWsImg = await run(["images", "build", imgContextDir, "--workspace", imgWsId, "--name", "worker", "--tag", "v1", "--idempotency-key", "img-build-ws"], 0, "", true);
+  assert.equal(builtWsImg.status, "succeeded");
+  assert.equal((await run(["images", "builds", "--workspace", imgWsId], 0, "", true)).builds[0].id, buildId);
+  assert.equal((await run(["images", "build-get", buildId, "--workspace", imgWsId], 0, "", true)).id, buildId);
+  assert.equal((await run(["images", "build-logs", buildId, "--workspace", imgWsId], 0, "", true)).logs, "step 1 ok\n");
+  assert.equal((await run(["images", "build-cancel", buildId, "--workspace", imgWsId, "--idempotency-key", "img-cancel-ws"], 0, "", true)).status, "cancelled");
+  assert.equal((await run(["images", "delete", "w-abc/worker", "v1", "--workspace", imgWsId], 0, "", true)).deleted, true);
+  assert.equal((await run(["images", "tokens", "list", "--workspace", imgWsId], 0, "", true)).tokens[0].id, tokenId);
+  assert.equal((await run(["images", "tokens", "create", "--workspace", imgWsId, "--name", "ci-token"], 0, "", true)).token.id, tokenId);
+  assert.equal((await run(["images", "tokens", "revoke", tokenId, "--workspace", imgWsId], 0, "", true)).revoked, true);
   assert.equal((await run(["compute", "settings"], 0, "", true)).price.id, revisionId);
   assert.equal(requests.at(-1).query.workspaceId, undefined);
   assert.equal((await run(["compute", "prices"], 0, "", true)).prices[0].ratesMinorPerUnit.vcpu_second, "0.00001");

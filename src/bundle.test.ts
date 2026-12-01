@@ -1066,6 +1066,79 @@ runtime:
   });
 });
 
+describe("persistent volume manifests", () => {
+  it("bundles a schemaVersion 3 service declaring one persistent volume and rejects maxInstances > 1", async () => {
+    const directory = await temporaryDirectory();
+    await mkdir(path.join(directory, "frontend"), { recursive: true });
+    await writeFile(path.join(directory, "frontend/index.html"), "<!doctype html><title>Vol</title>");
+    await writeFile(
+      path.join(directory, "opencloud.yaml"),
+      `schemaVersion: 3
+appId: 11111111-1111-4111-8111-111111111111
+frontend:
+  directory: frontend
+runtime:
+  sdk:
+    version: 2.9.0
+containers:
+  - name: web
+    kind: service
+    image: cr.opencloud.ai/apps/11111111-1111-4111-8111-111111111111/web@sha256:${"a".repeat(64)}
+    service:
+      port: 8080
+      startupProbe:
+        path: /health
+      readinessProbe:
+        path: /health
+      scaling:
+        minInstances: 0
+        maxInstances: 1
+    volumes:
+      - name: app-data
+        mountPath: /home/node
+        sizeGiB: 10
+`,
+    );
+    const bundle = await buildBundle(directory);
+    expect(bundle.manifest.containers?.[0]?.kind).toBe("service");
+    if (bundle.manifest.containers?.[0]?.kind === "service") {
+      expect(bundle.manifest.containers[0].volumes).toEqual([
+        { name: "app-data", mountPath: "/home/node", sizeGiB: 10 },
+      ]);
+    }
+
+    await writeFile(
+      path.join(directory, "opencloud.yaml"),
+      `schemaVersion: 3
+appId: 11111111-1111-4111-8111-111111111111
+frontend:
+  directory: frontend
+runtime:
+  sdk:
+    version: 2.9.0
+containers:
+  - name: web
+    kind: service
+    image: cr.opencloud.ai/apps/11111111-1111-4111-8111-111111111111/web@sha256:${"a".repeat(64)}
+    service:
+      port: 8080
+      startupProbe:
+        path: /health
+      readinessProbe:
+        path: /health
+      scaling:
+        minInstances: 0
+        maxInstances: 2
+    volumes:
+      - name: app-data
+        mountPath: /home/node
+        sizeGiB: 10
+`,
+    );
+    await expect(buildBundle(directory)).rejects.toThrow(/scaling\.maxInstances to 1/);
+  });
+});
+
 async function e2eFixture(source?: string): Promise<string> {
   const directory = await temporaryDirectory();
   await mkdir(path.join(directory, "frontend"), { recursive: true });

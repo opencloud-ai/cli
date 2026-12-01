@@ -83,6 +83,26 @@ export const mutationDispositionRegistry = {
     boundary: "exact_app", recovery: "server_replay",
     reason: "The retained key replays revocation of the exact registry connection while pinned images stay retained.",
   },
+  "opencloud containers volumes delete": {
+    boundary: "exact_app", recovery: "server_replay",
+    reason: "The retained key replays permanent deletion of the exact detached, paused, or lost persistent volume.",
+  },
+  "opencloud app dev containers volumes delete": {
+    boundary: "exact_app", recovery: "server_replay",
+    reason: "The retained key replays permanent deletion of the exact development persistent volume.",
+  },
+  "opencloud images build": {
+    boundary: "exact_app", recovery: "server_replay",
+    reason: "The retained key replays admission of the exact app-scoped container image build.",
+  },
+  "opencloud images delete": {
+    boundary: "exact_app", recovery: "intrinsic_reconcile",
+    reason: "Deleting the exact app container image tag is convergent; active deployment pins stay protected.",
+  },
+  "opencloud images build-cancel": {
+    boundary: "exact_app", recovery: "server_replay",
+    reason: "The retained key replays cancellation of the exact app container image build.",
+  },
   "opencloud app export create": {
     boundary: "exact_app", recovery: "durable_operation",
     reason: "The retained key replays the export operation; the operation returns the same export coordinate.",
@@ -568,6 +588,54 @@ export const nonJournalMutationInventory = {
     recovery: "credential_orphan_expiry",
     reason:
       "The endpoint is unkeyed; a response lost before protected storage can orphan one bounded 24-hour credential, which expires and is replaced on rerun.",
+  },
+  "workspace.images.delete_tag": {
+    sourceFile: "src/index.ts",
+    operation: "control:deleteWorkspaceImageTag",
+    commanderLeaves: ["opencloud images delete"],
+    entryPoints: ["images delete --workspace"],
+    recovery: "intrinsic_reconcile",
+    reason: "Deleting a workspace container image tag is convergent; active deployment pins remain protected.",
+  },
+  "workspace.images.build": {
+    sourceFile: "src/index.ts",
+    operation: "control:createWorkspaceImageBuild",
+    commanderLeaves: ["opencloud images build"],
+    entryPoints: ["images build --workspace"],
+    recovery: "explicit_server_replay",
+    reason: "An idempotency key replays admission of the exact workspace container image build.",
+  },
+  "workspace.images.build_context": {
+    sourceFile: "src/index.ts",
+    operation: "PUT /v1/workspaces/{}/images/builds/{}/context",
+    commanderLeaves: ["opencloud images build"],
+    entryPoints: ["images build --workspace"],
+    recovery: "explicit_server_replay",
+    reason: "Streaming the .tar.gz build context transitions an admitted uploading build once.",
+  },
+  "workspace.images.build_cancel": {
+    sourceFile: "src/index.ts",
+    operation: "control:cancelWorkspaceImageBuild",
+    commanderLeaves: ["opencloud images build-cancel"],
+    entryPoints: ["images build-cancel --workspace"],
+    recovery: "explicit_server_replay",
+    reason: "An idempotency key replays cancellation of the exact workspace container image build.",
+  },
+  "workspace.images.token_create": {
+    sourceFile: "src/index.ts",
+    operation: "control:createWorkspaceRegistryToken",
+    commanderLeaves: ["opencloud images login", "opencloud images tokens create"],
+    entryPoints: ["images login", "images tokens create"],
+    recovery: "credential_orphan_expiry",
+    reason: "The unkeyed token endpoint creates a bounded revocable registry token that can be revoked or left to expire.",
+  },
+  "workspace.images.token_revoke": {
+    sourceFile: "src/index.ts",
+    operation: "control:revokeWorkspaceRegistryToken",
+    commanderLeaves: ["opencloud images tokens revoke"],
+    entryPoints: ["images tokens revoke"],
+    recovery: "intrinsic_revocation_retry",
+    reason: "Revoking a workspace registry token by ID converges on immediate revocation.",
   },
 } as const satisfies Record<string, NonJournalMutationRecord>;
 

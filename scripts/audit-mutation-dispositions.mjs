@@ -629,9 +629,11 @@ function isExactAppMutationCall(node, environment, file) {
     const route = node.arguments[1] && normalizedRoute(node.arguments[1]);
     const matching = [...operations.values()].find(operation =>
       operation.method === verb && normalizedContractRoute(operation.path) === route);
-    // Known account uploads belong to the separately audited bootstrap inventory.
+    // Known account/workspace uploads belong to the separately audited non-journal inventory.
     // Unknown/dynamic paths still require an exact-app journal.
-    return matching ? Boolean(matching.path?.includes("{appId}")) : true;
+    return matching
+      ? Boolean(matching.path?.includes("{appId}"))
+      : !route?.startsWith("/v1/workspaces/{}/");
   }
   if (method === "uploadDeployment") return true;
   if (!["post", "patch", "put", "delete"].includes(method) || !node.arguments[0]) {

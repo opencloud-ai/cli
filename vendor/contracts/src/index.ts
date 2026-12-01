@@ -1,5 +1,6 @@
 export * from "./api.js";
 export * from "./containers.js";
+export * from "./compute-images.js";
 export * from "./compute-files.js";
 export * from "./app-portability.js";
 export * from "./agent-tasks.js";
