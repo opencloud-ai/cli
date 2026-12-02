@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.25.0
+
+- Added full Container Compute ADR 0009 contract support (private app networks,
+  database containers, opt-in rolling deployments, live volume backups & restore,
+  and declarative scaling rules):
+  - Updated vendored manifest and compute contracts (`@opencloud/contracts` and
+    `@opencloud/compute-protocol`) so `opencloud.yaml` accepts
+    `deploy.containerStrategy: "rolling"`, container `network` (`enabled`,
+    `ports`), `dependsOn`, `stopSignal`, `stopGraceSeconds`, worker TCP/HTTP
+    probes (`startupProbe`, `readinessProbe`, `livenessProbe`), and declarative
+    `scaling.rules` (`open_requests`, `cpu`, `memory`, `queue_backlog`,
+    `custom_metric`).
+  - Updated `opencloud containers list|get` response parsing (`computeWorkloadSchema`)
+    to accept `network`, `dependsOn`, `monthlyEstimate`, and `scalingStatus`, and
+    to `.strip()` unknown top-level workload fields for forward compatibility.
+  - Updated installation capability checks (`assertContainersOffered`) to
+    recognize `appNetwork`, `rollingDeploys`, `volumeBackups`, and
+    `scalingRules`.
+  - Added `--scope <all|database|volumes>` to `opencloud backup restore`
+    (defaults to `all`; validates scope locally before calling the API) and
+    added `volumes` snapshot metadata to `backupOutput`.
+
 ## 3.24.0
 
 - Added full support for container persistent volumes (ADR 0008):

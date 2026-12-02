@@ -48,8 +48,33 @@ const failedExecution = isDev => ({ ...execution(isDev), executionId: failedExec
 const workload = isDev => ({ name: "worker", kind: "worker", revisionId, ...environment(isDev), imageDigest: `registry.test/image@sha256:${"a".repeat(64)}`,
   resources: { cpu: 1, memoryGiB: 2, scratchGiB: 1 },
   volumes: [{ name: "data", mountPath: "/data", sizeGiB: 5 }],
+  network: { enabled: true, ports: [{ port: 5432, protocol: "tcp" }] },
+  dependsOn: [{ name: "db", condition: "ready" }],
   limits: { kind: "worker", startupTimeoutSeconds: 120, worker: { replicas: 1, maxReplicas: 1, restart: "always" } },
-  hourlyEstimate: null, state: "running", generation: 3, paused: false, pauseReason: null, replicaOverride: null,
+  hourlyEstimate: null,
+  monthlyEstimate: {
+    priceVersionId: revisionId,
+    currency: "usd",
+    computeMonthlyMinor: "1200",
+    volumeMonthlyMinor: "50",
+    totalMonthlyMinor: "1250",
+    estimatedInstances: 1,
+    volumeGiB: 5,
+    volumePricePlaceholder: false,
+  },
+  scalingStatus: {
+    desired: 1,
+    min: 1,
+    max: 1,
+    action: "steady",
+    reason: "within target band",
+    blockedReason: null,
+    activeRule: "default",
+    observedValue: null,
+    evaluatedAt: now,
+  },
+  futurePlatformField: "stripped-by-contract",
+  state: "running", generation: 3, paused: false, pauseReason: null, replicaOverride: null,
   counts: { desired: 1, starting: 0, ready: 0, running: 1, draining: 0, failed: 0 }, instances: [], error: null, usage, observedAt: now });
 const volumeId = "10000000-0000-4000-8000-000000000006";
 const buildId = "10000000-0000-4000-8000-000000000007";
@@ -384,8 +409,14 @@ try {
   assert.equal((await run(["containers", "registry", "list", appId])).connections.length, 1);
   await run(["containers", "registry", "remove", appId, revisionId]);
 
-  // Persistent volume commands (production + development) and volume-backed workload responses.
-  assert.equal((await run(["containers", "get", appId, "worker"])).volumes[0].name, "data");
+  // Persistent volume commands (production + development) and ADR 0009 workload fields.
+  const inspectedWorker = await run(["containers", "get", appId, "worker"]);
+  assert.equal(inspectedWorker.volumes[0].name, "data");
+  assert.equal(inspectedWorker.network.ports[0].port, 5432);
+  assert.equal(inspectedWorker.dependsOn[0].name, "db");
+  assert.equal(inspectedWorker.monthlyEstimate.totalMonthlyMinor, "1250");
+  assert.equal(inspectedWorker.scalingStatus.action, "steady");
+  assert.equal("futurePlatformField" in inspectedWorker, false);
   assert.equal((await run(["containers", "volumes", "list", appId])).volumes[0].volumeId, volumeId);
   assert.equal(requests.at(-1).path, `/v1/apps/${appId}/container-volumes`);
   assert.equal((await run(["containers", "volumes", "delete", appId, volumeId, "--idempotency-key", "vol-del-prod"])).state, "deleting");

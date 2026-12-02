@@ -2,7 +2,7 @@ import { z } from "zod";
 import { dataSearchDeclarationsSchema } from "./data-search.js";
 import { CronExpressionParser } from "cron-parser";
 import { agentTaskDefinitionSchema } from "./agent-tasks.js";
-import { containerDefinitionsSchema, containerNameSchema } from "./containers.js";
+import { containerDefinitionsSchema, containerDeployStrategySchema, containerNameSchema } from "./containers.js";
 import { appRoutesSchema, compileAppRoutes, matchAppRoute, parseAppRouteRequest, AppRouteError } from "./app-routes.js";
 import {
   alertAggregationSchema,
@@ -432,6 +432,12 @@ export const openCloudManifestV3Schema = z
       z.object({ container: containerNameSchema }).strict(),
     ]),
     containers: containerDefinitionsSchema.optional(),
+    deploy: z
+      .object({
+        containerStrategy: containerDeployStrategySchema.default("replace"),
+      })
+      .strict()
+      .optional(),
     routes: appRoutesSchema.optional(),
     provides: z
       .object({ integration: providedIntegrationSchema })
@@ -453,7 +459,9 @@ export const openCloudManifestSchema = z
         context.addIssue({ code: "custom", path: ["frontend", "container"], message: "Container frontend must reference a declared service" });
       }
       const systemFunctions = new Set(manifest.functions.filter(definition => definition.access === "system").map(definition => definition.name));
-      const metrics = new Set(manifest.observability?.metrics.map(metric => metric.name) ?? []);
+      const metricTypes = new Map(manifest.observability?.metrics.map(metric => [metric.name, metric.type]) ?? []);
+      const metrics = new Set(metricTypes.keys());
+      const queueNames = new Set(manifest.queues.map(queue => queue.name));
       containers.forEach((definition, index) => {
         for (const [position, name] of definition.permissions.functions.entries()) {
           if (!systemFunctions.has(name)) context.addIssue({ code: "custom", path: ["containers", index, "permissions", "functions", position], message: "Container capabilities must reference declared system Functions" });
@@ -461,6 +469,29 @@ export const openCloudManifestSchema = z
         for (const [position, name] of definition.permissions.metrics.entries()) {
           if (!metrics.has(name)) context.addIssue({ code: "custom", path: ["containers", index, "permissions", "metrics", position], message: "Container metrics must reference declarations in this manifest" });
         }
+        const scalingRules =
+          definition.kind === "service"
+            ? definition.service.scaling.rules ?? []
+            : definition.kind === "worker"
+              ? definition.worker.scaling?.rules ?? []
+              : [];
+        const scalingRulesPath =
+          definition.kind === "service"
+            ? ["containers", index, "service", "scaling", "rules"]
+            : ["containers", index, "worker", "scaling", "rules"];
+        scalingRules.forEach((rule, ruleIndex) => {
+          if (rule.type === "queue_backlog" && !queueNames.has(rule.queue)) {
+            context.addIssue({ code: "custom", path: [...scalingRulesPath, ruleIndex, "queue"], message: `Scaling rule references unknown queue: ${rule.queue}` });
+          }
+          if (rule.type === "custom_metric") {
+            const metricType = metricTypes.get(rule.metric);
+            if (!metricType) {
+              context.addIssue({ code: "custom", path: [...scalingRulesPath, ruleIndex, "metric"], message: `Scaling rule references unknown metric: ${rule.metric}` });
+            } else if (metricType !== "gauge") {
+              context.addIssue({ code: "custom", path: [...scalingRulesPath, ruleIndex, "metric"], message: `Scaling rule custom_metric "${rule.metric}" must be a gauge metric` });
+            }
+          }
+        });
         if (definition.kind === "job" && definition.job.onComplete && !systemFunctions.has(definition.job.onComplete)) {
           context.addIssue({ code: "custom", path: ["containers", index, "job", "onComplete"], message: "Completion must reference a declared system Function" });
         }

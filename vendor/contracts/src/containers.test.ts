@@ -95,6 +95,10 @@ describe("container manifest contracts", () => {
       workers: false,
       containerFrontend: false,
       persistentVolumes: false,
+      appNetwork: false,
+      rollingDeploys: false,
+      volumeBackups: false,
+      scalingRules: false,
       imageRegistry: false,
       imageBuilds: false,
     });
@@ -130,14 +134,223 @@ describe("container manifest contracts", () => {
     expect(containerDefinitionSchema.safeParse({ ...volService, volumes: [{ name: "a", mountPath: "/a", sizeGiB: 1 }, { name: "b", mountPath: "/b", sizeGiB: 1 }] }).success).toBe(false);
     expect(() => parseManifest({ ...base, containers: [volService, { ...volWorker, volumes: [{ name: "data", mountPath: "/state", sizeGiB: 1 }] }] })).toThrow(/unique/i);
     // Capability check flags persistentVolumes when compute is on without volumes.
+    const baseCaps = {
+      jobs: true, services: true, workers: true, containerFrontend: true, persistentVolumes: false,
+      appNetwork: false, rollingDeploys: false, volumeBackups: false, scalingRules: false,
+      imageRegistry: false, imageBuilds: false,
+    };
     expect(unsupportedComputeCapabilities(
       { frontend: { directory: "frontend" }, containers: [containerDefinitionSchema.parse(volService)] },
-      { jobs: true, services: true, workers: true, containerFrontend: true, persistentVolumes: false },
+      baseCaps,
     )).toEqual(["persistentVolumes"]);
     expect(unsupportedComputeCapabilities(
       { frontend: { directory: "frontend" }, containers: [containerDefinitionSchema.parse(volService)] },
-      { jobs: true, services: true, workers: true, containerFrontend: true, persistentVolumes: true },
+      { ...baseCaps, persistentVolumes: true },
     )).toEqual([]);
+  });
+  it("validates private app networks, worker TCP probes, acyclic dependsOn, stop policy, rolling deploys and declarative scaling rules", () => {
+    const db = {
+      name: "db",
+      kind: "worker" as const,
+      image: "postgres:16-alpine",
+      egress: "none" as const,
+      network: { enabled: true, ports: [{ port: 5432, protocol: "tcp" as const }] },
+      stopSignal: "SIGINT" as const,
+      stopGraceSeconds: 60,
+      volumes: [{ name: "pgdata", mountPath: "/var/lib/postgresql/data", sizeGiB: 10 as const }],
+      worker: {
+        replicas: 1,
+        maxReplicas: 1,
+        startupProbe: { tcpPort: 5432, timeoutSeconds: 2 },
+        readinessProbe: { tcpPort: 5432, timeoutSeconds: 2 },
+      },
+    };
+    const api = {
+      ...service,
+      name: "api",
+      network: { enabled: true, ports: [] },
+      dependsOn: [{ name: "db", condition: "ready" as const }],
+      service: {
+        ...service.service,
+        scaling: {
+          minInstances: 1,
+          maxInstances: 10,
+          rules: [
+            { type: "cpu" as const, thresholdPercent: 70, scaleUpForSeconds: 60, scaleDownCooldownSeconds: 300, stepSize: 1 },
+            { type: "custom_metric" as const, metric: "pending_orders", threshold: 50 },
+          ],
+        },
+      },
+    };
+    const queueWorker = {
+      ...worker,
+      name: "consumer",
+      network: { enabled: true },
+      dependsOn: [{ name: "db" }],
+      worker: {
+        replicas: 1,
+        maxReplicas: 6,
+        scaling: {
+          minReplicas: 1,
+          maxReplicas: 6,
+          rules: [{ type: "queue_backlog" as const, queue: "emails", threshold: 100 }],
+        },
+      },
+    };
+    const parsed = parseManifest({
+      ...base,
+      deploy: { containerStrategy: "rolling" },
+      functions: [{ name: "send-email", entrypoint: "functions/send-email.ts", access: "system" }],
+      queues: [{ name: "emails", function: "send-email" }],
+      observability: { metrics: [{ name: "pending_orders", type: "gauge" }] },
+      containers: [db, api, queueWorker],
+    });
+    expect(parsed.schemaVersion).toBe(3);
+    // Rejects scaling rules on volume-backed containers and open_requests on workers.
+    expect(containerDefinitionSchema.safeParse({
+      ...db,
+      worker: { ...db.worker, scaling: { minReplicas: 1, maxReplicas: 1, rules: [{ type: "cpu", thresholdPercent: 70 }] } },
+    }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({
+      ...queueWorker,
+      worker: { ...queueWorker.worker, scaling: { minReplicas: 1, maxReplicas: 4, rules: [{ type: "open_requests", threshold: 50 }] } },
+    }).success).toBe(false);
+    // Rejects cyclic dependsOn, self-dependency, and depending on a job.
+    expect(() => parseManifest({
+      ...base,
+      containers: [
+        { ...api, name: "a", service: { ...service.service }, dependsOn: [{ name: "b" }] },
+        { ...api, name: "b", service: { ...service.service }, dependsOn: [{ name: "a" }] },
+      ],
+    })).toThrow(/acyclic/i);
+    expect(() => parseManifest({
+      ...base,
+      containers: [{ ...api, service: { ...service.service }, dependsOn: [{ name: "batch" }] }, job],
+    })).toThrow(/job/i);
+    // Rejects worker probe port outside declared network.ports and privileged ports < 1024.
+    expect(containerDefinitionSchema.safeParse({
+      ...db,
+      worker: { ...db.worker, readinessProbe: { tcpPort: 5433 } },
+    }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({
+      ...db,
+      network: { enabled: true, ports: [{ port: 80 }] },
+    }).success).toBe(false);
+    // Capability checks flag appNetwork and scalingRules when off (rollingDeploys falls back to replace).
+    const fullCaps = {
+      jobs: true, services: true, workers: true, containerFrontend: true, persistentVolumes: true,
+      appNetwork: false, rollingDeploys: false, volumeBackups: false, scalingRules: false,
+      imageRegistry: false, imageBuilds: false,
+    };
+    if (parsed.schemaVersion === 3) {
+      expect(unsupportedComputeCapabilities(parsed, fullCaps).sort()).toEqual(["appNetwork", "scalingRules"]);
+      expect(unsupportedComputeCapabilities(parsed, { ...fullCaps, appNetwork: true, scalingRules: true })).toEqual([]);
+    }
+
+    // Finding #13: service with 8 private ports NOT including service.port exceeds protocol cap (9 > 8).
+    const eightOtherPorts = Array.from({ length: 8 }, (_, i) => ({ port: 9001 + i, protocol: "tcp" as const }));
+    expect(containerDefinitionSchema.safeParse({
+      ...service,
+      network: { enabled: true, ports: eightOtherPorts },
+    }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({
+      ...service,
+      network: { enabled: true, ports: [...eightOtherPorts.slice(0, 7), { port: 8080, protocol: "tcp" as const }] },
+    }).success).toBe(true);
+
+    // Finding #6: worker with minReplicas: 0 requires a queue_backlog rule; duplicate rule types are rejected.
+    expect(containerDefinitionSchema.safeParse({
+      ...worker,
+      worker: { scaling: { minReplicas: 0, maxReplicas: 4, rules: [{ type: "cpu", thresholdPercent: 70 }] } },
+    }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({
+      ...worker,
+      worker: { scaling: { minReplicas: 0, maxReplicas: 4, rules: [{ type: "queue_backlog", queue: "emails", threshold: 10 }] } },
+    }).success).toBe(true);
+    expect(containerDefinitionSchema.safeParse({
+      ...service,
+      service: {
+        ...service.service,
+        scaling: {
+          minInstances: 1,
+          maxInstances: 4,
+          rules: [{ type: "cpu", thresholdPercent: 70 }, { type: "cpu", thresholdPercent: 85 }],
+        },
+      },
+    }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({
+      ...worker,
+      worker: {
+        scaling: {
+          minReplicas: 1,
+          maxReplicas: 4,
+          rules: [
+            { type: "queue_backlog", queue: "emails", threshold: 10 },
+            { type: "queue_backlog", queue: "emails", threshold: 20 },
+          ],
+        },
+      },
+    }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({
+      ...worker,
+      worker: {
+        scaling: {
+          minReplicas: 1,
+          maxReplicas: 4,
+          rules: [
+            { type: "queue_backlog", queue: "emails", threshold: 10 },
+            { type: "queue_backlog", queue: "billing", threshold: 20 },
+          ],
+        },
+      },
+    }).success).toBe(true);
+
+    // Finding #20: dependsOn rejects minInstances: 0 services and 0-replica workers.
+    expect(() => parseManifest({
+      ...base,
+      containers: [
+        { ...service, name: "idle-svc", service: { ...service.service, scaling: { minInstances: 0, maxInstances: 2 } } },
+        { ...service, name: "caller", dependsOn: [{ name: "idle-svc" }] },
+      ],
+    })).toThrow(/minInstances/);
+    expect(() => parseManifest({
+      ...base,
+      containers: [
+        { ...worker, name: "idle-wrk", worker: { replicas: 0, maxReplicas: 2 } },
+        { ...service, name: "caller", dependsOn: [{ name: "idle-wrk" }] },
+      ],
+    })).toThrow(/at least 1 replica/);
+
+    // Finding #21: stopSignal, stopGraceSeconds, dependsOn, and worker probes require appNetwork capability.
+    expect(unsupportedComputeCapabilities(
+      { frontend: { directory: "frontend" }, containers: [containerDefinitionSchema.parse({ ...worker, stopSignal: "SIGINT" })] },
+      fullCaps,
+    )).toEqual(["appNetwork"]);
+    expect(unsupportedComputeCapabilities(
+      { frontend: { directory: "frontend" }, containers: [containerDefinitionSchema.parse({ ...worker, stopGraceSeconds: 30 })] },
+      fullCaps,
+    )).toEqual(["appNetwork"]);
+    expect(unsupportedComputeCapabilities(
+      { frontend: { directory: "frontend" }, containers: [containerDefinitionSchema.parse({ ...worker, worker: { replicas: 1, readinessProbe: { tcpPort: 5432 } } })] },
+      fullCaps,
+    )).toEqual(["appNetwork"]);
+
+    // Finding #40: custom_metric rejects counter metrics, worker.replicas must lie within scaling bounds.
+    expect(() => parseManifest({
+      ...base,
+      observability: { metrics: [{ name: "req_total", type: "counter" }] },
+      containers: [{
+        ...service,
+        service: {
+          ...service.service,
+          scaling: { minInstances: 1, maxInstances: 5, rules: [{ type: "custom_metric", metric: "req_total", threshold: 10 }] },
+        },
+      }],
+    })).toThrow(/gauge/i);
+    expect(containerDefinitionSchema.safeParse({
+      ...worker,
+      worker: { replicas: 5, scaling: { minReplicas: 1, maxReplicas: 3, rules: [{ type: "cpu", thresholdPercent: 70 }] } },
+    }).success).toBe(false);
   });
 });
 

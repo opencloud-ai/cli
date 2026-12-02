@@ -129,7 +129,30 @@ const server = createServer(async (request, response) => {
     request.method === "GET" &&
     request.url === `/v1/apps/${appId}/backups`
   ) {
-    payload = [{ id: backupId, appId, state: "succeeded" }];
+    payload = [
+      {
+        id: backupId,
+        appId,
+        state: "succeeded",
+        volumes: [
+          {
+            id: "00000000-0000-4000-8000-00000000000c",
+            backupId,
+            volumeId: "00000000-0000-4000-8000-00000000000d",
+            volumeName: "pgdata",
+            workloadName: "db",
+            sizeMiB: 10240,
+            archiveBytes: 4096,
+            sha256: "a".repeat(64),
+            snapshotMethod: "xfs_reflink_freeze",
+            freezeMs: 12,
+            state: "ready",
+            createdAt: contractTimestamp,
+            completedAt: contractTimestamp,
+          },
+        ],
+      },
+    ];
   } else if (
     request.url?.includes("/integrations/") &&
     request.url.endsWith("/binding-operations")
@@ -195,13 +218,15 @@ async function runCli(arguments_, options = {}) {
     );
     child.stdin.end(options.input);
   });
+  const expectedStatus = options.expectedStatus ?? 0;
   assert.equal(
     result.status,
-    0,
-    `${arguments_.join(" ")} failed\n${result.stdout}\n${result.stderr}`,
+    expectedStatus,
+    `${arguments_.join(" ")} exited with ${result.status} (expected ${expectedStatus})\n${result.stdout}\n${result.stderr}`,
   );
   assert.equal(result.signal, null);
-  const lines = result.stdout.trim().split("\n").filter(Boolean);
+  const outputText = (expectedStatus === 0 ? result.stdout : result.stderr || result.stdout).trim();
+  const lines = outputText.split("\n").filter(Boolean);
   assert.equal(lines.length, 1, `${arguments_.join(" ")} emitted extra JSON`);
   return JSON.parse(lines[0]);
 }
@@ -703,6 +728,49 @@ try {
     },
     {
       arguments_: [
+        "backup",
+        "restore",
+        appId,
+        backupId,
+        "--scope",
+        "volumes",
+        ...noFollow,
+        "contract-backup-restore-volumes",
+      ],
+      method: "POST",
+      url: `/v1/apps/${appId}/backups/${backupId}/restore`,
+      idempotencyKey: "contract-backup-restore-volumes",
+    },
+    {
+      arguments_: [
+        "backup",
+        "restore",
+        appId,
+        backupId,
+        "--scope",
+        "database",
+        ...noFollow,
+        "contract-backup-restore-database",
+      ],
+      method: "POST",
+      url: `/v1/apps/${appId}/backups/${backupId}/restore`,
+      idempotencyKey: "contract-backup-restore-database",
+    },
+    {
+      arguments_: [
+        "backup",
+        "restore",
+        appId,
+        backupId,
+        ...noFollow,
+        "contract-backup-restore-default",
+      ],
+      method: "POST",
+      url: `/v1/apps/${appId}/backups/${backupId}/restore`,
+      idempotencyKey: "contract-backup-restore-default",
+    },
+    {
+      arguments_: [
         "cron",
         "invoke",
         appId,
@@ -815,6 +883,40 @@ try {
       changes: [{ path: "frontend/index.html", content: "updated" }],
     },
   );
+  const restoreRequests = requests.filter(
+    (request) =>
+      request.method === "POST" &&
+      request.url === `/v1/apps/${appId}/backups/${backupId}/restore`,
+  );
+  assert.deepEqual(
+    restoreRequests.map((request) => ({
+      key: request.headers["idempotency-key"],
+      body: JSON.parse(request.body.toString("utf8")),
+    })),
+    [
+      { key: "contract-backup-restore-volumes", body: { scope: "volumes" } },
+      { key: "contract-backup-restore-database", body: { scope: "database" } },
+      { key: "contract-backup-restore-default", body: {} },
+    ],
+  );
+  const requestsBeforeInvalidScope = requests.length;
+  const invalidScope = await runCli(
+    [
+      "backup",
+      "restore",
+      appId,
+      backupId,
+      "--scope",
+      "invalid",
+      "--no-follow",
+      "--idempotency-key",
+      "contract-backup-restore-invalid",
+    ],
+    { expectedStatus: 1 },
+  );
+  assert.equal(requests.length, requestsBeforeInvalidScope);
+  assert.equal(invalidScope.ok, false);
+  assert.equal(invalidScope.error.code, "INVALID_OPTION");
 
   process.stdout.write(
     `Owner HTTP contract passed across ${requests.length} bounded requests.\n`,

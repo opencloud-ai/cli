@@ -14,20 +14,93 @@ import {
   computeNameSchema,
   computeOutputPolicySchema,
   computePinnedImageSchema,
+  computePrivatePortSchema,
   computeProbeSchema,
   computeResourceAllocationSchema,
+  computeStopGraceSecondsSchema,
+  computeStopSignalSchema,
   computeTimestampSchema,
   computeVolumeMountPathSchema,
   computeVolumeSizeGiBSchema,
+  computeWorkerProbeSchema,
   volumeMaxInodes,
+  type ComputePrivatePort,
   type ComputeResourceAllocation,
+  type ComputeStopSignal,
+  type ComputeWorkerProbe,
 } from "@opencloud/compute-protocol";
 import { customMetricNameSchema, customMetricMeasurementSchema, customMetricDimensionsSchema } from "./api-core.js";
 import { computeInstanceDiagnosticsSchema } from "./compute-observation.js";
 
 export { computeEnvironmentBindingSchema, computeKindSchema, computeNameSchema, computeInstanceStateSchema, volumeMaxInodes };
+export type { ComputePrivatePort, ComputeStopSignal, ComputeWorkerProbe };
 export const containerNameSchema = computeNameSchema;
 export const containerKindSchema = computeKindSchema;
+export const containerStopSignalSchema = computeStopSignalSchema;
+export const containerStopGraceSecondsSchema = computeStopGraceSecondsSchema;
+export const containerPrivatePortSchema = computePrivatePortSchema;
+export const containerNetworkSchema = z.object({
+  enabled: z.boolean().default(true),
+  ports: z.array(containerPrivatePortSchema).max(8).default([]),
+}).strict().superRefine((network, context) => {
+  if (!network.enabled && network.ports.length > 0) {
+    context.addIssue({ code: "custom", path: ["ports"], message: "Private ports require network.enabled to be true" });
+  }
+  const seen = new Set<string>();
+  for (const [index, entry] of network.ports.entries()) {
+    const key = `${entry.protocol}:${entry.port}`;
+    if (seen.has(key)) {
+      context.addIssue({ code: "custom", path: ["ports", index], message: "Private ports must be unique" });
+    }
+    seen.add(key);
+  }
+});
+export type ContainerNetwork = z.infer<typeof containerNetworkSchema>;
+export const containerJobNetworkSchema = z.object({
+  enabled: z.boolean().default(true),
+}).strict();
+export const containerDependencySchema = z.object({
+  name: containerNameSchema,
+  condition: z.enum(["ready", "started"]).default("ready"),
+}).strict();
+export type ContainerDependency = z.infer<typeof containerDependencySchema>;
+const scalingRuleTimingFields = {
+  scaleUpForSeconds: z.number().int().min(15).max(900).default(60),
+  scaleDownCooldownSeconds: z.number().int().min(30).max(3_600).default(300),
+  stepSize: z.number().int().min(1).max(5).default(1),
+};
+export const containerScalingRuleSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("open_requests"),
+    threshold: z.number().int().min(1).max(100),
+    ...scalingRuleTimingFields,
+  }).strict(),
+  z.object({
+    type: z.literal("cpu"),
+    thresholdPercent: z.number().int().min(10).max(95),
+    ...scalingRuleTimingFields,
+  }).strict(),
+  z.object({
+    type: z.literal("memory"),
+    thresholdPercent: z.number().int().min(20).max(95),
+    ...scalingRuleTimingFields,
+  }).strict(),
+  z.object({
+    type: z.literal("queue_backlog"),
+    queue: computeNameSchema,
+    threshold: z.number().int().min(1).max(100_000),
+    ...scalingRuleTimingFields,
+  }).strict(),
+  z.object({
+    type: z.literal("custom_metric"),
+    metric: customMetricNameSchema,
+    threshold: z.number().finite().positive().max(1_000_000_000),
+    ...scalingRuleTimingFields,
+  }).strict(),
+]);
+export type ContainerScalingRule = z.infer<typeof containerScalingRuleSchema>;
+export const containerDeployStrategySchema = z.enum(["replace", "rolling"]);
+export type ContainerDeployStrategy = z.infer<typeof containerDeployStrategySchema>;
 export const containerVolumeSizeGiBSchema = computeVolumeSizeGiBSchema;
 export const containerVolumeMountPathSchema = computeVolumeMountPathSchema;
 export const containerVolumeSchema = z.object({
@@ -88,6 +161,28 @@ export const containerJobPolicySchema = z.object({
   outputs: computeOutputPolicySchema.optional(),
   onComplete: computeNameSchema.optional(),
 }).strict();
+function validateUniqueScalingRules(
+  rules: readonly z.infer<typeof containerScalingRuleSchema>[],
+  context: z.RefinementCtx,
+): void {
+  const seen = new Set<string>();
+  rules.forEach((rule, index) => {
+    const key =
+      rule.type === "queue_backlog"
+        ? `queue_backlog:${rule.queue}`
+        : rule.type === "custom_metric"
+          ? `custom_metric:${rule.metric}`
+          : rule.type;
+    if (seen.has(key)) {
+      context.addIssue({
+        code: "custom",
+        path: ["rules", index],
+        message: `Duplicate scaling rule (${key})`,
+      });
+    }
+    seen.add(key);
+  });
+}
 export const containerServicePolicySchema = z.object({
   port: z.number().int().min(1024).max(65_535).default(8080),
   concurrency: z.number().int().min(1).max(100).default(20),
@@ -96,24 +191,112 @@ export const containerServicePolicySchema = z.object({
   scaling: z.object({
     minInstances: z.number().int().min(0).max(20).default(0),
     maxInstances: z.number().int().min(1).max(20).default(5),
-  }).strict().prefault({}).refine(value => value.minInstances <= value.maxInstances, "minInstances must not exceed maxInstances"),
+    rules: z.array(containerScalingRuleSchema).min(1).max(5).optional(),
+  }).strict().prefault({}).superRefine((value, context) => {
+    if (value.minInstances > value.maxInstances) {
+      context.addIssue({ code: "custom", path: ["minInstances"], message: "minInstances must not exceed maxInstances" });
+    }
+    if (value.rules) validateUniqueScalingRules(value.rules, context);
+  }),
   startupProbe: computeProbeSchema,
   readinessProbe: computeProbeSchema,
   livenessProbe: computeProbeSchema.optional(),
 }).strict();
+const containerWorkerScalingSchema = z.object({
+  minReplicas: z.number().int().min(0).max(20).default(1),
+  maxReplicas: z.number().int().min(1).max(20).default(5),
+  rules: z.array(containerScalingRuleSchema).min(1).max(5),
+}).strict().superRefine((scaling, context) => {
+  if (scaling.minReplicas > scaling.maxReplicas) {
+    context.addIssue({ code: "custom", path: ["minReplicas"], message: "minReplicas must not exceed maxReplicas" });
+  }
+  if (scaling.minReplicas === 0 && !scaling.rules.some((rule) => rule.type === "queue_backlog")) {
+    context.addIssue({
+      code: "custom",
+      path: ["minReplicas"],
+      message: "Workers with scaling.minReplicas 0 require at least one queue_backlog scaling rule",
+    });
+  }
+  validateUniqueScalingRules(scaling.rules, context);
+  scaling.rules.forEach((rule, index) => {
+    if (rule.type === "open_requests") {
+      context.addIssue({ code: "custom", path: ["rules", index, "type"], message: "Workers cannot use open_requests scaling rules" });
+    }
+  });
+});
 const containerWorkerPolicyInputSchema = z.object({
-  replicas: z.number().int().min(0).max(20).default(1),
+  replicas: z.number().int().min(0).max(20).optional(),
   maxReplicas: z.number().int().min(1).max(20).optional(),
   restart: z.literal("always").default("always"),
+  startupProbe: computeWorkerProbeSchema.optional(),
+  readinessProbe: computeWorkerProbeSchema.optional(),
+  livenessProbe: computeWorkerProbeSchema.optional(),
+  scaling: containerWorkerScalingSchema.optional(),
+}).strict();
+const computeWorkerProbeOutputSchema = z.union([
+  z.object({ path: computeApplicationPathSchema, port: z.number().int().min(1024).max(65_535), timeoutSeconds: z.number().int().min(1).max(5) }).strict(),
+  z.object({ tcpPort: z.number().int().min(1024).max(65_535), timeoutSeconds: z.number().int().min(1).max(5) }).strict(),
+]);
+const scalingRuleTimingOutputFields = {
+  scaleUpForSeconds: z.number().int().min(15).max(900),
+  scaleDownCooldownSeconds: z.number().int().min(30).max(3_600),
+  stepSize: z.number().int().min(1).max(5),
+};
+const containerScalingRuleOutputSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("open_requests"), threshold: z.number().int().min(1).max(100), ...scalingRuleTimingOutputFields }).strict(),
+  z.object({ type: z.literal("cpu"), thresholdPercent: z.number().int().min(10).max(95), ...scalingRuleTimingOutputFields }).strict(),
+  z.object({ type: z.literal("memory"), thresholdPercent: z.number().int().min(20).max(95), ...scalingRuleTimingOutputFields }).strict(),
+  z.object({ type: z.literal("queue_backlog"), queue: computeNameSchema, threshold: z.number().int().min(1).max(100_000), ...scalingRuleTimingOutputFields }).strict(),
+  z.object({ type: z.literal("custom_metric"), metric: customMetricNameSchema, threshold: z.number().finite().positive().max(1_000_000_000), ...scalingRuleTimingOutputFields }).strict(),
+]);
+const containerWorkerScalingOutputSchema = z.object({
+  minReplicas: z.number().int().min(0).max(20),
+  maxReplicas: z.number().int().min(1).max(20),
+  rules: z.array(containerScalingRuleOutputSchema).min(1).max(5),
+}).strict();
+const containerWorkerPolicyOutputSchema = z.object({
+  replicas: z.number().int().min(0).max(20),
+  maxReplicas: z.number().int().min(1).max(20),
+  restart: z.literal("always"),
+  startupProbe: computeWorkerProbeOutputSchema.optional(),
+  readinessProbe: computeWorkerProbeOutputSchema.optional(),
+  livenessProbe: computeWorkerProbeOutputSchema.optional(),
+  scaling: containerWorkerScalingOutputSchema.optional(),
 }).strict();
 export const containerWorkerPolicySchema = containerWorkerPolicyInputSchema
-  .transform(value => ({ ...value, maxReplicas: value.maxReplicas ?? Math.max(1, value.replicas) }))
-  .pipe(containerWorkerPolicyInputSchema.required())
-  .refine(value => value.replicas <= value.maxReplicas, "replicas must not exceed maxReplicas");
+  .transform((value) => {
+    const replicas = value.replicas ?? (value.scaling ? value.scaling.minReplicas : 1);
+    return {
+      ...value,
+      replicas,
+      maxReplicas: value.maxReplicas ?? Math.max(1, replicas, value.scaling?.maxReplicas ?? 1),
+    };
+  })
+  .pipe(containerWorkerPolicyOutputSchema)
+  .superRefine((value, context) => {
+    if (value.replicas > value.maxReplicas) {
+      context.addIssue({ code: "custom", path: ["replicas"], message: "replicas must not exceed maxReplicas" });
+    }
+    if (value.scaling) {
+      if (value.scaling.maxReplicas > value.maxReplicas) {
+        context.addIssue({ code: "custom", path: ["scaling", "maxReplicas"], message: "scaling.maxReplicas must not exceed worker.maxReplicas" });
+      }
+      if (value.replicas < value.scaling.minReplicas || value.replicas > value.scaling.maxReplicas) {
+        context.addIssue({ code: "custom", path: ["replicas"], message: "replicas must be between scaling.minReplicas and scaling.maxReplicas" });
+      }
+    }
+  });
+const steadyContainerExtraFields = {
+  volumes: z.array(containerVolumeSchema).min(1).max(1).optional(),
+  network: containerNetworkSchema.optional(),
+  dependsOn: z.array(containerDependencySchema).max(8).optional(),
+  stopSignal: containerStopSignalSchema.optional(),
+  stopGraceSeconds: containerStopGraceSecondsSchema.optional(),
+};
 export const containerDefinitionSchema = z.discriminatedUnion("kind", [
-  z.object({ ...containerCommonFields, kind: z.literal("job"), job: containerJobPolicySchema }).strict(),
-  z.object({ ...containerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema, volumes: z.array(containerVolumeSchema).min(1).max(1).optional() }).strict(),
-  z.object({ ...containerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema, volumes: z.array(containerVolumeSchema).min(1).max(1).optional() }).strict(),
+  z.object({ ...containerCommonFields, kind: z.literal("job"), job: containerJobPolicySchema, network: containerJobNetworkSchema.optional() }).strict(),
+  z.object({ ...containerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema, ...steadyContainerExtraFields }).strict(),
+  z.object({ ...containerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema, ...steadyContainerExtraFields }).strict(),
 ]).superRefine((definition, context) => {
   for (const name of Object.keys(definition.secrets)) {
     if (Object.hasOwn(definition.env, name)) context.addIssue({ code: "custom", path: ["secrets", name], message: "An environment name cannot also reference a secret" });
@@ -124,17 +307,64 @@ export const containerDefinitionSchema = z.discriminatedUnion("kind", [
   if (definition.kind === "service" && definition.volumes?.length && definition.service.scaling.maxInstances !== 1) {
     context.addIssue({ code: "custom", path: ["service", "scaling", "maxInstances"], message: "Services with persistent volumes must set scaling.maxInstances to 1" });
   }
+  if (definition.kind === "service" && definition.volumes?.length && definition.service.scaling.rules?.length) {
+    context.addIssue({ code: "custom", path: ["service", "scaling", "rules"], message: "Services with persistent volumes cannot declare scaling rules" });
+  }
   if (definition.kind === "worker" && definition.volumes?.length && definition.worker.maxReplicas !== 1) {
     context.addIssue({ code: "custom", path: ["worker", "maxReplicas"], message: "Workers with persistent volumes must set maxReplicas to 1" });
+  }
+  if (definition.kind === "worker" && definition.volumes?.length && definition.worker.scaling?.rules.length) {
+    context.addIssue({ code: "custom", path: ["worker", "scaling", "rules"], message: "Workers with persistent volumes cannot declare scaling rules" });
+  }
+  if (definition.kind === "service" && definition.network?.enabled) {
+    const effectivePorts = new Set(definition.network.ports.map((entry) => `${entry.protocol}:${entry.port}`));
+    effectivePorts.add(`tcp:${definition.service.port}`);
+    if (effectivePorts.size > 8) {
+      context.addIssue({
+        code: "custom",
+        path: ["network", "ports"],
+        message: "Service private ports plus service.port must not exceed 8",
+      });
+    }
+  }
+  if (definition.kind === "worker") {
+    const probes = [
+      ["startupProbe", definition.worker.startupProbe],
+      ["readinessProbe", definition.worker.readinessProbe],
+      ["livenessProbe", definition.worker.livenessProbe],
+    ] as const;
+    const declaredTcpPorts = new Set(
+      (definition.network?.enabled ? definition.network.ports : [])
+        .filter((entry) => entry.protocol === "tcp")
+        .map((entry) => entry.port),
+    );
+    const probePorts = new Set<number>();
+    for (const [probeName, probe] of probes) {
+      if (!probe) continue;
+      const port = "tcpPort" in probe ? probe.tcpPort : probe.port;
+      probePorts.add(port);
+      if (definition.network?.enabled && !declaredTcpPorts.has(port)) {
+        context.addIssue({
+          code: "custom",
+          path: ["worker", probeName],
+          message: "Worker probe port must match a declared TCP port in network.ports",
+        });
+      }
+    }
+    if (probePorts.size > 1) {
+      context.addIssue({ code: "custom", path: ["worker"], message: "Worker probes must target a single TCP port" });
+    }
   }
   if (new TextEncoder().encode(JSON.stringify(definition)).length > 65_536) context.addIssue({ code: "custom", message: "Normalized container configuration exceeds 64 KiB" });
 });
 export const containerDefinitionsSchema = z.array(containerDefinitionSchema).max(10).superRefine((definitions, context) => {
   const seen = new Set<string>();
   const seenVolumes = new Set<string>();
+  const byName = new Map<string, ContainerDefinition>();
   definitions.forEach((definition, index) => {
     if (seen.has(definition.name)) context.addIssue({ code: "custom", path: [index, "name"], message: "Container names must be unique" });
     seen.add(definition.name);
+    byName.set(definition.name, definition);
     if (definition.kind !== "job" && definition.volumes) {
       definition.volumes.forEach((volume, volumeIndex) => {
         if (seenVolumes.has(volume.name)) {
@@ -144,6 +374,62 @@ export const containerDefinitionsSchema = z.array(containerDefinitionSchema).max
       });
     }
   });
+  definitions.forEach((definition, index) => {
+    if (definition.kind === "job" || !definition.dependsOn?.length) return;
+    const depSeen = new Set<string>();
+    definition.dependsOn.forEach((dependency, depIndex) => {
+      if (depSeen.has(dependency.name)) {
+        context.addIssue({ code: "custom", path: [index, "dependsOn", depIndex, "name"], message: "Container dependencies must be unique" });
+      }
+      depSeen.add(dependency.name);
+      if (dependency.name === definition.name) {
+        context.addIssue({ code: "custom", path: [index, "dependsOn", depIndex, "name"], message: "A container cannot depend on itself" });
+        return;
+      }
+      const target = byName.get(dependency.name);
+      if (!target) {
+        context.addIssue({ code: "custom", path: [index, "dependsOn", depIndex, "name"], message: `Unknown container dependency: ${dependency.name}` });
+      } else if (target.kind === "job") {
+        context.addIssue({ code: "custom", path: [index, "dependsOn", depIndex, "name"], message: "Containers cannot depend on a job workload" });
+      } else if (target.kind === "service" && target.service.scaling.minInstances === 0) {
+        context.addIssue({
+          code: "custom",
+          path: [index, "dependsOn", depIndex, "name"],
+          message: `dependsOn target "${target.name}" must set service.scaling.minInstances to at least 1`,
+        });
+      } else if (
+        target.kind === "worker" &&
+        (target.worker.scaling ? target.worker.scaling.minReplicas === 0 : target.worker.replicas === 0)
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: [index, "dependsOn", depIndex, "name"],
+          message: `dependsOn target "${target.name}" must keep at least 1 replica running`,
+        });
+      }
+    });
+  });
+  // Acyclic dependency validation via 3-color DFS
+  const color = new Map<string, 0 | 1 | 2>();
+  const visit = (name: string): boolean => {
+    color.set(name, 1);
+    const def = byName.get(name);
+    if (def && def.kind !== "job") {
+      for (const dep of def.dependsOn ?? []) {
+        const state = color.get(dep.name) ?? 0;
+        if (state === 1) return true;
+        if (state === 0 && byName.has(dep.name) && visit(dep.name)) return true;
+      }
+    }
+    color.set(name, 2);
+    return false;
+  };
+  for (const [index, def] of definitions.entries()) {
+    if ((color.get(def.name) ?? 0) === 0 && visit(def.name)) {
+      context.addIssue({ code: "custom", path: [index, "dependsOn"], message: "Container dependsOn graph must be acyclic" });
+      break;
+    }
+  }
 });
 export type ContainerDefinition = z.infer<typeof containerDefinitionSchema>;
 export type ContainerJobDefinition = Extract<ContainerDefinition, { kind: "job" }>;
@@ -384,12 +670,39 @@ export const computeWorkloadLimitsSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("worker"), startupTimeoutSeconds: z.number().int().min(1).max(300), worker: containerWorkerPolicySchema }).strict(),
 ]);
 export const computeHourlyEstimateSchema = z.object({ priceVersionId: computeIdSchema, currency: computeCurrencySchema, perInstanceHourMinor: computeDecimalSchema }).strict();
+export const computeMonthlyEstimateSchema = z.object({
+  priceVersionId: computeIdSchema.nullable(),
+  currency: computeCurrencySchema,
+  computeMonthlyMinor: computeDecimalSchema,
+  volumeMonthlyMinor: computeDecimalSchema,
+  totalMonthlyMinor: computeDecimalSchema,
+  estimatedInstances: z.number().int().min(0).max(20),
+  volumeGiB: z.number().int().min(0).max(50),
+  volumePricePlaceholder: z.boolean(),
+}).strict();
+export type ComputeMonthlyEstimate = z.infer<typeof computeMonthlyEstimateSchema>;
+export const computeScalingStatusSchema = z.object({
+  desired: z.number().int().min(0).max(20),
+  min: z.number().int().min(0).max(20),
+  max: z.number().int().min(1).max(20),
+  action: z.enum(["steady", "scale_up", "scale_down", "blocked"]),
+  reason: z.string().min(1).max(300),
+  blockedReason: z.string().min(1).max(200).nullable().default(null),
+  activeRule: z.enum(["open_requests", "cpu", "memory", "queue_backlog", "custom_metric", "default"]).nullable().default(null),
+  observedValue: z.number().finite().nonnegative().nullable().default(null),
+  evaluatedAt: computeTimestampSchema,
+}).strict();
+export type ComputeScalingStatus = z.infer<typeof computeScalingStatusSchema>;
 export const computeWorkloadSchema = z.object({
   name: containerNameSchema, kind: containerKindSchema, revisionId: computeIdSchema,
   ...environmentFields, imageDigest: computePinnedImageSchema,
   resources: containerResourcesSchema,
   volumes: z.array(containerVolumeSchema).min(1).max(1).optional(),
+  network: containerNetworkSchema.optional(),
+  dependsOn: z.array(containerDependencySchema).max(8).optional(),
   limits: computeWorkloadLimitsSchema, hourlyEstimate: computeHourlyEstimateSchema.nullable(),
+  monthlyEstimate: computeMonthlyEstimateSchema.nullable().optional(),
+  scalingStatus: computeScalingStatusSchema.nullable().optional(),
   state: computeWorkloadStateSchema, generation: z.number().int().positive(), paused: z.boolean(),
   pauseReason: z.enum(["manual", "budget", "authority", "crash_loop", "capacity", "deployment", "disabled"]).nullable(),
   replicaOverride: z.number().int().min(0).max(20).nullable(),
@@ -397,7 +710,7 @@ export const computeWorkloadSchema = z.object({
   instances: z.array(computeInstanceSchema).max(100),
   error: computeErrorSchema.nullable(), usage: computeUsageSchema,
   observedAt: computeTimestampSchema,
-}).strict().superRefine((value, context) => {
+}).strip().superRefine((value, context) => {
   environmentIssue(value, context);
   if (value.kind !== value.limits.kind) context.addIssue({ code: "custom", path: ["limits", "kind"], message: "Limits must match workload kind" });
 });
@@ -604,16 +917,43 @@ export const computeInstallationCapabilitiesSchema = z.object({
   jobs: z.boolean().default(false), services: z.boolean().default(false),
   workers: z.boolean().default(false), containerFrontend: z.boolean().default(false),
   persistentVolumes: z.boolean().default(false),
+  appNetwork: z.boolean().default(false),
+  rollingDeploys: z.boolean().default(false),
+  volumeBackups: z.boolean().default(false),
+  scalingRules: z.boolean().default(false),
   imageRegistry: z.boolean().default(false), imageBuilds: z.boolean().default(false),
 }).strip();
 export type ComputeInstallationCapabilities = z.infer<typeof computeInstallationCapabilitiesSchema>;
-export function unsupportedComputeCapabilities(manifest: { containers?: readonly ContainerDefinition[]; frontend: { container?: string } | { directory: string } }, capabilities: ComputeInstallationCapabilities): string[] {
+export function workloadUsesAppNetworkCapabilities(workload: ContainerDefinition): boolean {
+  if (workload.network?.enabled) return true;
+  if (workload.kind !== "job") {
+    if (workload.dependsOn?.length) return true;
+    if (workload.stopSignal !== undefined || workload.stopGraceSeconds !== undefined) return true;
+  }
+  if (
+    workload.kind === "worker" &&
+    Boolean(workload.worker.startupProbe || workload.worker.readinessProbe || workload.worker.livenessProbe)
+  ) {
+    return true;
+  }
+  return false;
+}
+export function unsupportedComputeCapabilities(manifest: { containers?: readonly ContainerDefinition[]; deploy?: { containerStrategy?: ContainerDeployStrategy }; frontend: { container?: string } | { directory: string } }, capabilities: ComputeInstallationCapabilities): string[] {
   const unsupported = new Set<string>();
   for (const workload of manifest.containers ?? []) {
     const key = { job: "jobs", service: "services", worker: "workers" }[workload.kind] as "jobs" | "services" | "workers";
     if (!capabilities[key]) unsupported.add(key);
     if (workload.kind !== "job" && workload.volumes?.length && !capabilities.persistentVolumes) {
       unsupported.add("persistentVolumes");
+    }
+    if (workloadUsesAppNetworkCapabilities(workload) && !capabilities.appNetwork) {
+      unsupported.add("appNetwork");
+    }
+    if (
+      (workload.kind === "service" && workload.service.scaling.rules?.length) ||
+      (workload.kind === "worker" && workload.worker.scaling?.rules.length)
+    ) {
+      if (!capabilities.scalingRules) unsupported.add("scalingRules");
     }
   }
   if ("container" in manifest.frontend && !capabilities.containerFrontend) unsupported.add("containerFrontend");

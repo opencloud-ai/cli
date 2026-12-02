@@ -190,7 +190,7 @@ import { hintOf, withHint } from "./cli-contract-error.js";
 import { brandCliError, brandText, commandName } from "./brand.js";
 import { asksForVersion } from "./version-request.js";
 
-const CLI_VERSION = "3.24.0";
+const CLI_VERSION = "3.25.0";
 setCliVersion(CLI_VERSION);
 
 const program = new Command()
@@ -1451,7 +1451,15 @@ function sourceOnlyFields(upload: DraftUpload): Partial<ReturnType<typeof source
 }
 
 const COMPUTE_CAPABILITY_NAMES: Readonly<Record<string, string>> = {
-  jobs: "container jobs", services: "container services", workers: "container workers", containerFrontend: "a container frontend",
+  jobs: "container jobs",
+  services: "container services",
+  workers: "container workers",
+  containerFrontend: "a container frontend",
+  persistentVolumes: "persistent container volumes",
+  appNetwork: "private container app networks",
+  rollingDeploys: "rolling container deployments",
+  volumeBackups: "container volume backups",
+  scalingRules: "declarative container scaling rules",
 };
 
 /**
@@ -1473,7 +1481,14 @@ async function assertContainersOffered(control: OpenCloudClient, bundle: Awaited
   const view = installationViewSchema.safeParse(installation);
   if (!view.success) return;
   const compute = view.data.capabilities.compute;
-  const unsupported = unsupportedComputeCapabilities({ containers: manifest.containers ?? [], frontend: manifest.frontend }, compute);
+  const unsupported = unsupportedComputeCapabilities(
+    {
+      containers: manifest.containers ?? [],
+      ...(manifest.deploy ? { deploy: manifest.deploy } : {}),
+      frontend: manifest.frontend,
+    },
+    compute,
+  );
   if (!unsupported.length) return;
   const missing = unsupported.map((name) => COMPUTE_CAPABILITY_NAMES[name] ?? name);
   throw callerFailure(new CliContractError("COMPUTE_NOT_OFFERED", Object.values(compute).some(Boolean)
@@ -6746,26 +6761,52 @@ addOperationOptions(backup.command("create").argument("<app-id>")).action(
   },
 );
 
+const BACKUP_RESTORE_SCOPES = new Set(["all", "database", "volumes"]);
+
 addOperationOptions(
-  backup.command("restore").argument("<app-id>").argument("<backup-id>"),
-).action(async (appId, backupId, options: OperationOptions) => {
-  await outputDurableMutation(
-    {
-      commandId: "opencloud backup restore",
-      appId,
-      safeScope: { appId, backupId },
-      safeRequest: { action: "restore" },
-      explicitIdempotencyKey: options.idempotencyKey,
-    },
-    options,
-    (control, key) =>
-      control.post(
-        `/v1/apps/${encoded(appId)}/backups/${encoded(backupId)}/restore`,
-        {},
-        key,
-      ),
-  );
-});
+  backup
+    .command("restore")
+    .argument("<app-id>")
+    .argument("<backup-id>")
+    .option(
+      "--scope <scope>",
+      "restore scope: all, database, or volumes (defaults to all)",
+    ),
+).action(
+  async (
+    appId,
+    backupId,
+    options: OperationOptions & { scope?: string },
+  ) => {
+    const scope = options.scope?.trim();
+    if (scope !== undefined && !BACKUP_RESTORE_SCOPES.has(scope)) {
+      throw new CliContractError(
+        "INVALID_OPTION",
+        "--scope must be one of: all, database, volumes",
+      );
+    }
+    const body = scope && scope !== "all" ? { scope } : {};
+    await outputDurableMutation(
+      {
+        commandId: "opencloud backup restore",
+        appId,
+        safeScope: { appId, backupId },
+        safeRequest: {
+          action: "restore",
+          ...(scope && scope !== "all" ? { scope } : {}),
+        },
+        explicitIdempotencyKey: options.idempotencyKey,
+      },
+      options,
+      (control, key) =>
+        control.post(
+          `/v1/apps/${encoded(appId)}/backups/${encoded(backupId)}/restore`,
+          body,
+          key,
+        ),
+    );
+  },
+);
 
 addOperationOptions(
   backup

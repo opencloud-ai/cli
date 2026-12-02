@@ -88,6 +88,113 @@ export const computeProbeSchema = z
     timeoutSeconds: z.number().int().min(1).max(5).default(2),
   })
   .strict();
+export const computeHttpPortProbeSchema = z
+  .object({
+    path: computeApplicationPathSchema,
+    port: z.number().int().min(1024).max(65_535),
+    timeoutSeconds: z.number().int().min(1).max(5).default(2),
+  })
+  .strict();
+export const computeTcpProbeSchema = z
+  .object({
+    tcpPort: z.number().int().min(1024).max(65_535),
+    timeoutSeconds: z.number().int().min(1).max(5).default(2),
+  })
+  .strict();
+export const computeWorkerProbeSchema = z.union([computeHttpPortProbeSchema, computeTcpProbeSchema]);
+export type ComputeWorkerProbe = z.infer<typeof computeWorkerProbeSchema>;
+export const computeStopSignalSchema = z.enum(["SIGTERM", "SIGINT", "SIGQUIT"]);
+export type ComputeStopSignal = z.infer<typeof computeStopSignalSchema>;
+export const computeStopGraceSecondsSchema = z.number().int().min(10).max(120);
+export const computePrivatePortSchema = z
+  .object({
+    port: z.number().int().min(1024).max(65_535),
+    protocol: z.enum(["tcp", "udp"]).default("tcp"),
+  })
+  .strict();
+export type ComputePrivatePort = z.infer<typeof computePrivatePortSchema>;
+export const computeAppNetworkScopeIdSchema = z.string().regex(/^[a-f0-9]{16}$/);
+export const computeAppNetworkSchema = z
+  .object({
+    scopeId: computeAppNetworkScopeIdSchema,
+    ports: z.array(computePrivatePortSchema).max(8).default([]),
+  })
+  .strict();
+export type ComputeAppNetwork = z.infer<typeof computeAppNetworkSchema>;
+const UUID_SCOPE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+/** Pure browser-safe FIPS 180-4 SHA-256 hex digest (zero Node built-ins). */
+function sha256HexUtf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const data = new Uint8Array(paddedLen);
+  data.set(bytes);
+  data[bytes.length] = 0x80;
+  const view = new DataView(data.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15]! >>> 7) | (w[i - 15]! << 25)) ^ ((w[i - 15]! >>> 18) | (w[i - 15]! << 14)) ^ (w[i - 15]! >>> 3);
+      const s1 = ((w[i - 2]! >>> 17) | (w[i - 2]! << 15)) ^ ((w[i - 2]! >>> 19) | (w[i - 2]! << 13)) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, "0")).join("");
+}
+/** Fail-closed deterministic private app network scope identifier. */
+export function deriveComputeAppNetworkScopeId(input: {
+  installationId: string;
+  appId: string;
+  environment: "production" | "development";
+  developmentSessionId: string | null;
+}): string {
+  if (typeof input.installationId !== "string" || !UUID_SCOPE_RE.test(input.installationId)) {
+    throw new Error("App network scope requires a valid UUID installationId");
+  }
+  if (typeof input.appId !== "string" || !UUID_SCOPE_RE.test(input.appId)) {
+    throw new Error("App network scope requires a valid UUID appId");
+  }
+  if (input.environment === "production") {
+    if (input.developmentSessionId !== null) {
+      throw new Error("Production app network scope cannot carry a developmentSessionId");
+    }
+  } else if (typeof input.developmentSessionId !== "string" || !UUID_SCOPE_RE.test(input.developmentSessionId)) {
+    throw new Error("Development app network scope requires a valid UUID developmentSessionId");
+  }
+  const key =
+    input.environment === "production"
+      ? `${input.installationId}:${input.appId}:production`
+      : `${input.installationId}:${input.appId}:development:${input.developmentSessionId}`;
+  return sha256HexUtf8(key).slice(0, 16);
+}
 export const computeImageReferenceSchema = z
   .string()
   .min(1)
@@ -111,7 +218,10 @@ export const computeBoundedJsonSchema = z
  */
 export const COMPUTE_LEASE_MILLISECONDS = 300_000;
 export const COMPUTE_STOP_GRACE_MILLISECONDS = 10_000;
+export const COMPUTE_MAX_STOP_GRACE_MILLISECONDS = 120_000;
 export const COMPUTE_FUNDING_MILLISECONDS = COMPUTE_LEASE_MILLISECONDS + COMPUTE_STOP_GRACE_MILLISECONDS + 5_000;
+export const COMPUTE_MAX_FUNDING_MILLISECONDS =
+  COMPUTE_LEASE_MILLISECONDS + COMPUTE_MAX_STOP_GRACE_MILLISECONDS + 5_000;
 /**
  * A running instance reports cumulative usage at most this often, and again on
  * every state change (start, stop). The charge is allocation × time, so a
@@ -127,6 +237,8 @@ export const computeLeaseSchema = z
     expiresAt: computeTimestampSchema,
     killAfter: computeTimestampSchema,
     fundedUntil: computeTimestampSchema,
+    /** Explicit stop grace (10..120s) when a stateful workload opts past the 10s default. */
+    stopGraceSeconds: computeStopGraceSecondsSchema.optional(),
     signature: z.string().min(32).max(4_096),
   })
   .strict()
@@ -135,19 +247,25 @@ export const computeLeaseSchema = z
       expires = Date.parse(lease.expiresAt);
     const kill = Date.parse(lease.killAfter),
       funded = Date.parse(lease.fundedUntil);
+    const maxGraceMs =
+      lease.stopGraceSeconds === undefined ? COMPUTE_STOP_GRACE_MILLISECONDS : lease.stopGraceSeconds * 1_000;
+    const maxFundingMs =
+      lease.stopGraceSeconds === undefined
+        ? COMPUTE_FUNDING_MILLISECONDS
+        : COMPUTE_LEASE_MILLISECONDS + maxGraceMs + 5_000;
     if (expires <= issued || expires - issued > COMPUTE_LEASE_MILLISECONDS)
       context.addIssue({ code: "custom", path: ["expiresAt"], message: "Lease must last at most 5 minutes" });
-    if (kill < expires || kill - expires > COMPUTE_STOP_GRACE_MILLISECONDS)
+    if (kill < expires || kill - expires > maxGraceMs)
       context.addIssue({
         code: "custom",
         path: ["killAfter"],
-        message: "Kill deadline must be within 10 seconds of expiry",
+        message: `Kill deadline must be within ${maxGraceMs / 1_000} seconds of expiry`,
       });
-    if (funded < kill || funded - issued > COMPUTE_FUNDING_MILLISECONDS)
+    if (funded < kill || funded - issued > maxFundingMs || funded - issued > COMPUTE_MAX_FUNDING_MILLISECONDS)
       context.addIssue({
         code: "custom",
         path: ["fundedUntil"],
-        message: "Funding must cover termination within a 5-minute-15-second horizon",
+        message: "Funding must cover termination within the signed funding horizon",
       });
   });
 export type ComputeLease = z.infer<typeof computeLeaseSchema>;
@@ -339,6 +457,17 @@ export const computeLaunchRequestSchema = z
     inputs: z.array(computeInputGrantSchema).max(16).default([]),
     outputs: computeOutputPolicySchema.optional(),
     volumes: z.array(computeVolumeMountSchema).min(1).max(1).optional(),
+    appNetwork: computeAppNetworkSchema.optional(),
+    stopSignal: computeStopSignalSchema.optional(),
+    stopGraceSeconds: computeStopGraceSecondsSchema.optional(),
+    workerProbes: z
+      .object({
+        startupProbe: computeWorkerProbeSchema.optional(),
+        readinessProbe: computeWorkerProbeSchema.optional(),
+        livenessProbe: computeWorkerProbeSchema.optional(),
+      })
+      .strict()
+      .optional(),
     service: z
       .object({
         port: z.number().int().min(1024).max(65_535),
@@ -402,6 +531,56 @@ export const computeLaunchRequestSchema = z
       context.addIssue({ code: "custom", message: "Steady instances cannot carry job execution deadlines" });
     if ((request.kind === "service") !== (request.service !== undefined))
       context.addIssue({ code: "custom", path: ["service"], message: "Only services require an HTTP policy" });
+    if (request.workerProbes && request.kind !== "worker")
+      context.addIssue({ code: "custom", path: ["workerProbes"], message: "Only workers accept workerProbes" });
+    if (request.kind === "job" && request.appNetwork?.ports.length)
+      context.addIssue({ code: "custom", path: ["appNetwork", "ports"], message: "Jobs cannot expose private ports" });
+    if (request.kind === "job" && (request.stopSignal !== undefined || request.stopGraceSeconds !== undefined))
+      context.addIssue({ code: "custom", path: ["stopSignal"], message: "Jobs cannot customize stop policy" });
+    if (request.appNetwork) {
+      const seenPorts = new Set<string>();
+      for (const [index, entry] of request.appNetwork.ports.entries()) {
+        const key = `${entry.protocol}:${entry.port}`;
+        if (seenPorts.has(key)) {
+          context.addIssue({
+            code: "custom",
+            path: ["appNetwork", "ports", index],
+            message: "Private app network ports must be unique",
+          });
+        }
+        seenPorts.add(key);
+      }
+    }
+    if (request.workerProbes) {
+      const declaredTcpPorts = new Set(
+        (request.appNetwork?.ports ?? []).filter((entry) => entry.protocol === "tcp").map((entry) => entry.port),
+      );
+      const probeEntries = [
+        ["startupProbe", request.workerProbes.startupProbe],
+        ["readinessProbe", request.workerProbes.readinessProbe],
+        ["livenessProbe", request.workerProbes.livenessProbe],
+      ] as const;
+      const distinctPorts = new Set<number>();
+      for (const [name, probe] of probeEntries) {
+        if (!probe) continue;
+        const port = "tcpPort" in probe ? probe.tcpPort : probe.port;
+        distinctPorts.add(port);
+        if (request.appNetwork && !declaredTcpPorts.has(port)) {
+          context.addIssue({
+            code: "custom",
+            path: ["workerProbes", name],
+            message: "Worker probe port must match a declared private TCP port",
+          });
+        }
+      }
+      if (distinctPorts.size > 1) {
+        context.addIssue({
+          code: "custom",
+          path: ["workerProbes"],
+          message: "Worker probes must target a single TCP port",
+        });
+      }
+    }
     if (Object.keys(request.secretVersions ?? {}).some((name) => !(name in request.env)))
       context.addIssue({ code: "custom", path: ["secretVersions"], message: "A secret version names a missing entry" });
     if (
@@ -1052,6 +1231,10 @@ export const computeWorkerHelloSchema = z
         ingressProtocols: z.array(computeIngressProtocolSchema).min(1).max(8).optional(),
         /** Advertised only when the host is opted into persistent volumes (`volumeGiB > 0`). */
         persistentVolumes: z.boolean().optional(),
+        /** Advertised only when the host supports per-scope private app networks & scoped DNS. */
+        appNetworks: z.boolean().optional(),
+        /** Advertised only when the host supports live XFS volume snapshots & restores. */
+        volumeBackups: z.boolean().optional(),
       })
       .strict(),
     capacity: z
@@ -2313,3 +2496,44 @@ export const computeRegistryGateRollbackManifestRequestSchema = z
 export type ComputeRegistryGateRollbackManifestRequest = z.infer<
   typeof computeRegistryGateRollbackManifestRequestSchema
 >;
+
+export const computeSnapshotMethodSchema = z.enum(["xfs_ficlone_paused", "xfs_ficlone_unattached"]);
+export type ComputeSnapshotMethod = z.infer<typeof computeSnapshotMethodSchema>;
+
+export const computeSnapshotVolumeRequestSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    snapshotId: computeIdSchema,
+    volumeId: computeIdSchema,
+    maxFreezeMs: z.number().int().min(100).max(10_000).default(5_000),
+    pauseContainerInstanceId: computeIdSchema.optional(),
+  })
+  .strict();
+export type ComputeSnapshotVolumeRequest = z.infer<typeof computeSnapshotVolumeRequestSchema>;
+
+export const computeRestoreVolumeHeadersSchema = z
+  .object({
+    volumeId: computeIdSchema,
+    bytes: z
+      .number()
+      .int()
+      .refine((value) => computeVolumeSizeGiBSchema.safeParse(value / 1024 ** 3).success, {
+        message: "Volume bytes must match an allowed GiB tier",
+      }),
+    maxInodes: z.number().int().min(65_536).max(2_000_000),
+    expectedSha256: computeSha256Schema,
+  })
+  .strict();
+export type ComputeRestoreVolumeHeaders = z.infer<typeof computeRestoreVolumeHeadersSchema>;
+
+export const computeRestoreVolumeResponseSchema = z
+  .object({
+    protocolVersion: computeProtocolVersionSchema,
+    volumeId: computeIdSchema,
+    bytes: z.number().int().positive(),
+    maxInodes: z.number().int().positive(),
+    archiveBytes: z.number().int().min(0),
+    sha256: computeSha256Schema,
+  })
+  .strict();
+export type ComputeRestoreVolumeResponse = z.infer<typeof computeRestoreVolumeResponseSchema>;

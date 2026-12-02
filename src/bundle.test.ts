@@ -1137,6 +1137,82 @@ containers:
     );
     await expect(buildBundle(directory)).rejects.toThrow(/scaling\.maxInstances to 1/);
   });
+
+  it("bundles a schemaVersion 3 rolling-deploy manifest with private app network, dependsOn, worker TCP probe, and scaling rules", async () => {
+    const directory = await temporaryDirectory();
+    await mkdir(path.join(directory, "frontend"), { recursive: true });
+    await writeFile(path.join(directory, "frontend/index.html"), "<!doctype html><title>Net</title>");
+    await writeFile(
+      path.join(directory, "opencloud.yaml"),
+      `schemaVersion: 3
+appId: 11111111-1111-4111-8111-111111111111
+frontend:
+  directory: frontend
+deploy:
+  containerStrategy: rolling
+runtime:
+  sdk:
+    version: 2.9.0
+containers:
+  - name: db
+    kind: worker
+    image: cr.opencloud.ai/apps/11111111-1111-4111-8111-111111111111/db@sha256:${"a".repeat(64)}
+    stopSignal: SIGINT
+    stopGraceSeconds: 60
+    network:
+      enabled: true
+      ports:
+        - port: 5432
+          protocol: tcp
+    volumes:
+      - name: pgdata
+        mountPath: /var/lib/postgresql/data
+        sizeGiB: 10
+    worker:
+      replicas: 1
+      maxReplicas: 1
+      readinessProbe:
+        tcpPort: 5432
+        timeoutSeconds: 3
+  - name: api
+    kind: service
+    image: cr.opencloud.ai/apps/11111111-1111-4111-8111-111111111111/api@sha256:${"b".repeat(64)}
+    network:
+      enabled: true
+    dependsOn:
+      - name: db
+        condition: ready
+    service:
+      port: 8080
+      startupProbe:
+        path: /health
+      readinessProbe:
+        path: /health
+      scaling:
+        minInstances: 1
+        maxInstances: 4
+        rules:
+          - type: cpu
+            thresholdPercent: 70
+`,
+    );
+    const bundle = await buildBundle(directory);
+    expect(bundle.manifest.deploy?.containerStrategy).toBe("rolling");
+    expect(bundle.manifest.containers?.length).toBe(2);
+    const [db, api] = bundle.manifest.containers ?? [];
+    expect(db?.kind).toBe("worker");
+    if (db?.kind === "worker") {
+      expect(db.network).toEqual({ enabled: true, ports: [{ port: 5432, protocol: "tcp" }] });
+      expect(db.stopSignal).toBe("SIGINT");
+      expect(db.stopGraceSeconds).toBe(60);
+      expect(db.worker.readinessProbe).toEqual({ tcpPort: 5432, timeoutSeconds: 3 });
+    }
+    expect(api?.kind).toBe("service");
+    if (api?.kind === "service") {
+      expect(api.dependsOn).toEqual([{ name: "db", condition: "ready" }]);
+      expect(api.service.scaling.rules?.[0]).toMatchObject({ type: "cpu", thresholdPercent: 70 });
+    }
+  });
 });
 
 async function e2eFixture(source?: string): Promise<string> {

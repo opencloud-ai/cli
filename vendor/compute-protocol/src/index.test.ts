@@ -33,6 +33,7 @@ import {
   computeResolveImageRequestSchema,
   computeReleaseImageRequestSchema,
   computeHttpObservationSchema,
+  deriveComputeAppNetworkScopeId,
 } from "./index.js";
 
 const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -1346,5 +1347,32 @@ describe("ingress protocol 1: route intents, route grants and the route table", 
     expect(computeRemoveVolumeResponseSchema.parse({ removed: true })).toEqual({ removed: true });
     expect(computeWorkerOperations.removeVolume.path).toBe("/v1/volumes/remove");
     expect(computeHostQuiescenceRefusalReasonSchema.safeParse("volume_operation_pending").success).toBe(true);
+  });
+
+  it("validates UUID installationId, appId, and dev session in deriveComputeAppNetworkScopeId", () => {
+    expect(
+      deriveComputeAppNetworkScopeId({
+        installationId: id,
+        appId: id,
+        environment: "production",
+        developmentSessionId: null,
+      }),
+    ).toMatch(/^[a-f0-9]{16}$/);
+    expect(() =>
+      deriveComputeAppNetworkScopeId({
+        installationId: "not-a-uuid",
+        appId: id,
+        environment: "production",
+        developmentSessionId: null,
+      }),
+    ).toThrow(/installationId/);
+    expect(() =>
+      deriveComputeAppNetworkScopeId({
+        installationId: id,
+        appId: "bad:id",
+        environment: "production",
+        developmentSessionId: null,
+      }),
+    ).toThrow(/appId/);
   });
 });

@@ -346,6 +346,22 @@ const appIntegrationResourceSchema = z.object({
   writable: z.boolean(),
 });
 
+const backupVolumeSnapshotOutput = z.object({
+  id: uuid,
+  backupId: uuid,
+  volumeId: uuid,
+  volumeName: z.string(),
+  workloadName: z.string(),
+  sizeMiB: z.number().int().positive(),
+  archiveBytes: z.number().int().nonnegative(),
+  sha256: sha256.nullable(),
+  snapshotMethod: z.string(),
+  freezeMs: z.number().int().nonnegative().nullable(),
+  state: z.string(),
+  createdAt: z.string(),
+  completedAt: z.string().nullable(),
+});
+
 const backupOutput = z.object({
   id: uuid,
   appId: uuid,
@@ -354,6 +370,7 @@ const backupOutput = z.object({
   sha256: sha256.nullable(),
   state: z.string(),
   metadata: jsonObject,
+  volumes: z.array(backupVolumeSnapshotOutput).optional(),
   immutableUntil: z.string().nullable(),
   createdAt: z.string(),
   completedAt: z.string().nullable(),
@@ -4910,16 +4927,20 @@ getAiConnectionModels: operation({
     method: "POST",
     path: "/v1/apps/{appId}/backups/{backupId}/restore",
     summary: "Restore a backup",
-    description: "Restores an app database through the guarded restore path.",
+    description: "Restores an app database and/or container persistent volumes through the guarded restore path.",
     auth: "user",
     scopes: ["owner"],
-    input: appPath.extend({ backupId: uuid }),
+    input: appPath.extend({
+      backupId: uuid,
+      body: z.object({ scope: z.enum(["all", "database", "volumes"]).optional() }).optional(),
+    }),
     output: controlPlaneOperationSchema,
     idempotency: "required",
     mcp: {
       toolName: "restore_backup",
       title: "Restore backup",
-      description: "Restore an app database to a selected backup.",
+      description:
+        "Restore an app database and, when present in the backup, its container persistent volumes (defaults to scope 'all'; set body.scope to 'database' or 'volumes' to restore only one).",
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: false,

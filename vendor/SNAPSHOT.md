@@ -1,5 +1,16 @@
 # Public platform snapshots
 
+## CLI 3.25.0 container app networks, rolling deploys, volume backups, and scaling rules
+
+`compute-protocol/src/index.ts` (and `index.test.ts`), `contracts/src/containers.ts`
+(and `containers.test.ts`), `contracts/src/manifest.ts`, and
+`contracts/src/installation.test.ts` are verbatim snapshots from platform
+`evaluate-app-dashboard-kumo-ui` commit `d300c6211` (PR #528 Container Compute
+ADR 0009: private app networks, database containers, opt-in rolling deployments,
+live XFS volume backups & restore, and declarative scaling rules), with
+`backupVolumeSnapshotOutput`, `backupOutput.volumes`, and `restoreBackup`
+`body.scope` applied to `contracts/src/control-plane.ts`.
+
 ## CLI 3.24.0 persistent volumes and customer container images
 
 `compute-protocol/src/index.ts` (and `index.test.ts`), `contracts/src/containers.ts`
