@@ -3,7 +3,7 @@ import { parseAuthoredManifest, parseManifest, resolveAuthoredManifest } from ".
 import { appRoutesSchema, compileAppRoutes, matchAppRoute, parseAppRouteRequest } from "./app-routes.js";
 import {
   classifyComputeError, isExpectedComputeError, computeErrorCatalog, computeErrorSchema, computeJobSubmitRequestSchema,
-  computePriceDefinitionSchema, containerDefinitionSchema, normalizeComputeResources,
+  computePriceDefinitionSchema, containerDefinitionSchema, normalizeComputeResources, DEFAULT_CONTAINER_RESOURCES,
   unsupportedComputeCapabilities, containerRuntimeServiceRequestSchema, containerRuntimeServiceResponseSchema,
   containerServiceRequestBodyBytes, computeExecutionSchema, computeRefusalPage,
   resolvedContainerBuildContext, relativeDockerfilePathInContext,
@@ -29,11 +29,13 @@ describe("container manifest contracts", () => {
     const manifest = parseManifest({ ...base, containers: [job, service, worker] });
     expect(manifest.schemaVersion).toBe(3);
     if (manifest.schemaVersion !== 3) return;
-    expect(manifest.containers?.map(entry => entry.resources)).toEqual(Array.from({ length: 3 }, () => ({ cpu: 1, memoryGiB: 2, scratchGiB: 1 })));
+    expect(manifest.containers?.map(entry => entry.resources)).toEqual(Array.from({ length: 3 }, () => ({ cpu: 0.5, memoryGiB: 0.5, scratchGiB: 0.25 })));
+    expect(manifest.containers?.[0]?.resources).toEqual(DEFAULT_CONTAINER_RESOURCES);
     expect(manifest.containers?.[0]).toMatchObject({ job: { timeoutSeconds: 900, queueTimeoutSeconds: 86400, concurrency: 1, maxAttempts: 1, retryExitCodes: [] } });
     expect(manifest.containers?.[1]).toMatchObject({ service: { port: 8080, concurrency: 20, drainTimeoutSeconds: 30, scaling: { minInstances: 0, maxInstances: 5 } } });
     expect(manifest.containers?.[2]).toMatchObject({ worker: { replicas: 1, maxReplicas: 1, restart: "always" } });
     expect(normalizeComputeResources({ cpu: 2, memoryGiB: 4, scratchGiB: 10 })).toEqual({ vcpu: 2, memoryMib: 4096, scratchMib: 10240 });
+    expect(normalizeComputeResources({ cpu: 0.25, memoryGiB: 0.75, scratchGiB: 0.25 })).toEqual({ vcpu: 0.25, memoryMib: 768, scratchMib: 256 });
   });
   it("requires exactly one strict kind-specific object and unique bounded names", () => {
     for (const definition of [{ ...job, job: undefined }, { ...job, worker: {} }, { ...job, kind: "daemon" }, { ...worker, privileged: true }, { ...worker, worker: { replicas: 21 } }, { ...service, service: { ...service.service, scaling: { minInstances: 2, maxInstances: 1 } } }]) expect(containerDefinitionSchema.safeParse(definition).success).toBe(false);
@@ -46,7 +48,8 @@ describe("container manifest contracts", () => {
     expect(containerDefinitionSchema.safeParse({ ...worker, worker: { replicas: 2, maxReplicas: 1 } }).success).toBe(false);
   });
   it("enforces resource classes, bounded UTF-8 commands and normalized configuration", () => {
-    for (const resources of [{ cpu: 3 }, { memoryGiB: 3 }, { scratchGiB: 4 }, { cpu: 16 }, { gpu: 1 }]) expect(containerDefinitionSchema.safeParse({ ...job, resources }).success).toBe(false);
+    for (const resources of [{ cpu: 3, memoryGiB: 3.25 }, { cpu: 0.25, memoryGiB: 0.25, scratchGiB: 0.25 }, { cpu: 7.75, memoryGiB: 31.75 }]) expect(containerDefinitionSchema.parse({ ...job, resources }).resources).toMatchObject(resources);
+    for (const resources of [{ cpu: 0 }, { cpu: 0.3 }, { cpu: 8.25 }, { memoryGiB: 0.1 }, { memoryGiB: 32.25 }, { scratchGiB: 4 }, { scratchGiB: 0.5 }, { cpu: 16 }, { gpu: 1 }]) expect(containerDefinitionSchema.safeParse({ ...job, resources }).success).toBe(false);
     expect(containerDefinitionSchema.safeParse({ ...job, command: ["🚀".repeat(1_025)] }).success).toBe(false);
     expect(containerDefinitionSchema.safeParse({ ...job, args: Array(129).fill("x") }).success).toBe(false);
     expect(containerDefinitionSchema.safeParse({ ...job, env: { HUGE: "x".repeat(65_536) } }).success).toBe(false);
@@ -78,6 +81,13 @@ describe("container manifest contracts", () => {
     for (const path of ["//example.test/ready", "/../ready", "/%2e%2e/ready", "https://example.test", "/ready?x=1"]) expect(containerDefinitionSchema.safeParse({ ...service, service: { ...service.service, startupProbe: { path } } }).success).toBe(false);
     expect(containerDefinitionSchema.safeParse({ ...service, service: { ...service.service, livenessProbe: { exec: ["true"] } } }).success).toBe(false);
     expect(containerDefinitionSchema.safeParse({ ...job, job: { outputs: { directory: "/work/out", maxFiles: 1, maxTotalGiB: 2 } } }).success).toBe(false);
+    // A job that moves files keeps the 1 GiB scratch default it always had (R6); a named size wins.
+    const outputs = { directory: "/work/out", maxFiles: 1, maxTotalGiB: 1 };
+    expect(containerDefinitionSchema.parse({ ...job, job: { outputs } }).resources).toEqual({ cpu: 0.5, memoryGiB: 0.5, scratchGiB: 1 });
+    expect(containerDefinitionSchema.parse({ ...job, resources: { cpu: 2 }, job: { inputs: { maxFiles: 1, maxTotalGiB: 1 } } }).resources).toEqual({ cpu: 2, memoryGiB: 0.5, scratchGiB: 1 });
+    expect(containerDefinitionSchema.parse({ ...job, resources: { scratchGiB: 5 }, job: { outputs } }).resources.scratchGiB).toBe(5);
+    expect(containerDefinitionSchema.safeParse({ ...job, resources: { scratchGiB: 0.25 }, job: { outputs } }).success).toBe(false);
+    expect(containerDefinitionSchema.parse(job).resources.scratchGiB).toBe(0.25);
   });
   it("routes only to services and keeps frontend alternatives exclusive", () => {
     expect(() => parseManifest({ ...base, frontend: { container: "web" }, containers: [service] })).not.toThrow();

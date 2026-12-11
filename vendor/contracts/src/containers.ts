@@ -109,10 +109,21 @@ export const containerVolumeSchema = z.object({
   sizeGiB: containerVolumeSizeGiBSchema,
 }).strict();
 export type ContainerVolume = z.infer<typeof containerVolumeSchema>;
+/**
+ * The size a container gets when its manifest names none, which is how
+ * Agent-built apps are sized (capacity PRD R6). One constant so the staging
+ * cold-start measurement can flip it: 0.25 vCPU only if a cold start stays
+ * under 20 s there, otherwise 0.5 vCPU. Stored releases keep the size they
+ * were deployed with, because deployments store the manifest with defaults
+ * filled in.
+ */
+export const DEFAULT_CONTAINER_RESOURCES = Object.freeze({ cpu: 0.5, memoryGiB: 0.5, scratchGiB: 0.25 } as const);
+/** Container sizes: 0.25–8 vCPU and 0.25–32 GiB memory in 0.25 steps; scratch 0.25, 1, 2, 5, 10 or 20 GiB. */
+export const CONTAINER_SCRATCH_GIB_SIZES = [0.25, 1, 2, 5, 10, 20] as const;
 export const containerResourcesSchema = z.object({
-  cpu: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(8)]).default(1),
-  memoryGiB: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(8), z.literal(16), z.literal(32)]).default(2),
-  scratchGiB: z.union([z.literal(1), z.literal(2), z.literal(5), z.literal(10), z.literal(20)]).default(1),
+  cpu: z.number().min(0.25).max(8).multipleOf(0.25).default(DEFAULT_CONTAINER_RESOURCES.cpu),
+  memoryGiB: z.number().min(0.25).max(32).multipleOf(0.25).default(DEFAULT_CONTAINER_RESOURCES.memoryGiB),
+  scratchGiB: z.union(CONTAINER_SCRATCH_GIB_SIZES.map((size) => z.literal(size))).default(DEFAULT_CONTAINER_RESOURCES.scratchGiB),
 }).strict();
 export type ContainerResources = z.infer<typeof containerResourcesSchema>;
 /** The only manifest-to-worker unit conversion. Billing receives this exact allocation. */
@@ -555,13 +566,28 @@ function refineContainerDefinitions(
     }
   }
 }
-export const containerDefinitionSchema = z.discriminatedUnion("kind", [
+/**
+ * A job that moves files keeps the 1 GiB of scratch it always had when it names
+ * no scratch size: its outputs (1–10 GiB) and selected inputs are reserved
+ * from scratch, which the 0.25 GiB default could never hold (capacity PRD R6).
+ */
+export const JOB_FILES_DEFAULT_SCRATCH_GIB = 1;
+function jobFilesScratchDefault(value: unknown): unknown {
+  if (!value || typeof value !== "object") return value;
+  const raw = value as { kind?: unknown; job?: unknown; resources?: unknown };
+  const job = raw.job as { inputs?: unknown; outputs?: unknown } | null | undefined;
+  if (raw.kind !== "job" || !job || typeof job !== "object" || (job.inputs === undefined && job.outputs === undefined)) return value;
+  if (raw.resources === undefined) return { ...raw, resources: { scratchGiB: JOB_FILES_DEFAULT_SCRATCH_GIB } };
+  if (!raw.resources || typeof raw.resources !== "object" || Array.isArray(raw.resources) || "scratchGiB" in raw.resources) return value;
+  return { ...raw, resources: { ...raw.resources, scratchGiB: JOB_FILES_DEFAULT_SCRATCH_GIB } };
+}
+export const containerDefinitionSchema = z.preprocess(jobFilesScratchDefault, z.discriminatedUnion("kind", [
   z.object({ ...containerCommonFields, kind: z.literal("job"), job: containerJobPolicySchema, network: containerJobNetworkSchema.optional() }).strict(),
   z.object({ ...containerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema, ...steadyContainerExtraFields }).strict(),
   z.object({ ...containerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema, ...steadyContainerExtraFields }).strict(),
-]).superRefine(refineContainerDefinition);
+]).superRefine(refineContainerDefinition));
 export const containerDefinitionsSchema = z.array(containerDefinitionSchema).max(10).superRefine(refineContainerDefinitions);
-export const authoredContainerDefinitionSchema = z.discriminatedUnion("kind", [
+export const authoredContainerDefinitionSchema = z.preprocess(jobFilesScratchDefault, z.discriminatedUnion("kind", [
   z.object({ ...authoredContainerCommonFields, kind: z.literal("job"), job: containerJobPolicySchema, network: containerJobNetworkSchema.optional() }).strict(),
   z.object({ ...authoredContainerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema, ...steadyContainerExtraFields }).strict(),
   z.object({ ...authoredContainerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema, ...steadyContainerExtraFields }).strict(),
@@ -584,7 +610,7 @@ export const authoredContainerDefinitionSchema = z.discriminatedUnion("kind", [
     }
   }
   refineContainerDefinition(definition, context);
-});
+}));
 export const authoredContainerDefinitionsSchema = z.array(authoredContainerDefinitionSchema).max(10).superRefine(refineContainerDefinitions);
 export type ContainerDefinition = z.infer<typeof containerDefinitionSchema>;
 export type ContainerJobDefinition = Extract<ContainerDefinition, { kind: "job" }>;

@@ -1,5 +1,16 @@
 # Public platform snapshots
 
+## CLI 3.27.0 container sizes in steps of 0.25
+
+`compute-protocol/src/index.ts` (and `index.test.ts`) and
+`contracts/src/containers.ts` (and `containers.test.ts`) apply platform branch
+`feat/capacity-density` commits `0128a63d2` and `a9dce43f2` (capacity PRD R6): quarter-step
+`resources.cpu` / `resources.memoryGiB`, a 0.25 GiB scratch size,
+`DEFAULT_CONTAINER_RESOURCES` (0.5 vCPU / 0.5 GiB / 0.25 GiB scratch),
+`JOB_FILES_DEFAULT_SCRATCH_GIB` (a job with inputs or outputs keeps 1 GiB of
+scratch), `isWholeComputeAllocation`, and the worker `hello` `fractionalSizes`
+capability with quarter-step sold capacity.
+
 ## CLI 3.26.0 OpenCloud 3.0 readiness (`containers[].build`, `pro` plan, `app import from-export`, SDK 2.9.0 default)
 
 `bundler/src/index.ts` (and `index.test.ts`), `contracts/src/containers.ts` (and

@@ -19,6 +19,7 @@ import {
   computeRetireUndeliveredAllowancesResponseSchema,
   computePinnedImageSchema,
   computeResourceAllocationSchema,
+  isWholeComputeAllocation,
   computeUsageReportSchema,
   computeWorkerHelloSchema,
   computeWorkerOperations,
@@ -204,7 +205,7 @@ describe("compute protocol authority and compatibility", () => {
       { ...request, requestHash: "bad" },
       { ...request, protocolVersion: 2 },
       { ...request, launch: { ...request.launch, allocationHash: "bad" } },
-      { ...request, launch: { ...request.launch, allocation: { ...allocation, vcpu: 3 } } },
+      { ...request, launch: { ...request.launch, allocation: { ...allocation, vcpu: 3.3 } } },
       { ...request, capabilityToken: "secret" },
       { ...request, launch },
       ...["env", "input", "inputs", "service", "outputs", "command", "args", "capabilityToken"].map((field) => ({
@@ -361,11 +362,26 @@ describe("compute protocol authority and compatibility", () => {
       canonicalComputeSignaturePayload("opencloud.compute.v1.lease", binding, { invalid: Infinity }),
     ).toThrow();
   });
-  it("accepts only normalized whole resource allocations", () => {
+  it("accepts only normalized resource allocations in quarter steps", () => {
     expect(computeResourceAllocationSchema.parse(allocation)).toEqual(allocation);
+    expect(isWholeComputeAllocation(allocation)).toBe(true);
+    for (const small of [
+      { vcpu: 0.25, memoryMib: 256, scratchMib: 256 },
+      { vcpu: 0.5, memoryMib: 512, scratchMib: 1024 },
+      { vcpu: 3, memoryMib: 1024, scratchMib: 1024 },
+      { vcpu: 7.75, memoryMib: 32512, scratchMib: 20480 },
+    ]) {
+      expect(computeResourceAllocationSchema.parse(small)).toEqual(small);
+      expect(isWholeComputeAllocation(small)).toBe(false);
+    }
     for (const bad of [
       { ...allocation, memoryMib: 1000 },
-      { ...allocation, vcpu: 0.5 },
+      { ...allocation, memoryMib: 0 },
+      { ...allocation, memoryMib: 33024 },
+      { ...allocation, vcpu: 0.3 },
+      { ...allocation, vcpu: 0 },
+      { ...allocation, vcpu: 8.25 },
+      { ...allocation, scratchMib: 512 },
       { cpu: 2, memoryGiB: 4, scratchGiB: 10 },
     ]) {
       expect(computeResourceAllocationSchema.safeParse(bad).success).toBe(false);
@@ -913,6 +929,16 @@ describe("compute protocol authority and compatibility", () => {
     expect(
       computeWorkerHelloSchema.safeParse({ ...hello, capabilities: { ...hello.capabilities, sandbox: "runc" } })
         .success,
+    ).toBe(false);
+    // Quarter-step sold capacity and the fractional-sizes capability (capacity PRD R6).
+    const fractional = {
+      ...hello,
+      capabilities: { ...hello.capabilities, fractionalSizes: true },
+      capacity: { ...hello.capacity, cpu: 27.25, memoryGiB: 93.5 },
+    };
+    expect(computeWorkerHelloSchema.safeParse(fractional).success).toBe(true);
+    expect(
+      computeWorkerHelloSchema.safeParse({ ...fractional, capacity: { ...fractional.capacity, cpu: 27.3 } }).success,
     ).toBe(false);
   });
   it("keeps unobserved kernel and directional network counters unknown", () => {

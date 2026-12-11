@@ -14,21 +14,37 @@ export const computeKindSchema = z.enum(["job", "service", "worker"]);
 export const COMPUTE_INGRESS_PROTOCOL = 1 as const;
 export const computeIngressProtocolSchema = z.number().int().min(1).max(1_000);
 export const computeEnvironmentSchema = z.enum(["production", "development"]);
+/**
+ * Container sizes come in quarter steps (capacity PRD R6): 0.25–8 vCPU and
+ * 256 MiB–32 GiB of memory, each in steps of a quarter; scratch is one of the
+ * listed sizes. Quarters are exact binary fractions, so the arithmetic on them
+ * stays exact.
+ */
+export const COMPUTE_SCRATCH_MIB_SIZES = [256, 1024, 2048, 5120, 10240, 20480] as const;
 export const computeResourceAllocationSchema = z
   .object({
-    vcpu: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(8)]),
-    memoryMib: z.union([
-      z.literal(1024),
-      z.literal(2048),
-      z.literal(4096),
-      z.literal(8192),
-      z.literal(16384),
-      z.literal(32768),
-    ]),
-    scratchMib: z.union([z.literal(1024), z.literal(2048), z.literal(5120), z.literal(10240), z.literal(20480)]),
+    vcpu: z.number().min(0.25).max(8).multipleOf(0.25),
+    memoryMib: z.number().int().min(256).max(32768).multipleOf(256),
+    scratchMib: z.union(COMPUTE_SCRATCH_MIB_SIZES.map((size) => z.literal(size))),
   })
   .strict();
 export type ComputeResourceAllocation = z.infer<typeof computeResourceAllocationSchema>;
+
+const WHOLE_VCPU = new Set([1, 2, 4, 8]);
+const WHOLE_MEMORY_MIB = new Set([1024, 2048, 4096, 8192, 16384, 32768]);
+const WHOLE_SCRATCH_MIB = new Set([1024, 2048, 5120, 10240, 20480]);
+/**
+ * True for the sizes every worker has always accepted (1/2/4/8 vCPU, 1–32 GiB
+ * in doublings, 1/2/5/10/20 GiB scratch). Any other size goes only to hosts
+ * that advertise `capabilities.fractionalSizes` (capacity PRD R6 rollout).
+ */
+export function isWholeComputeAllocation(allocation: ComputeResourceAllocation): boolean {
+  return (
+    WHOLE_VCPU.has(allocation.vcpu) &&
+    WHOLE_MEMORY_MIB.has(allocation.memoryMib) &&
+    WHOLE_SCRATCH_MIB.has(allocation.scratchMib)
+  );
+}
 
 export const computeEnvironmentBindingSchema = z.discriminatedUnion("environment", [
   z.object({ environment: z.literal("production"), developmentSessionId: z.null() }).strict(),
@@ -1235,12 +1251,16 @@ export const computeWorkerHelloSchema = z
         appNetworks: z.boolean().optional(),
         /** Advertised only when the host supports live XFS volume snapshots & restores. */
         volumeBackups: z.boolean().optional(),
+        /** Advertised by workers that run containers sized in quarter steps
+         * (capacity PRD R6); without it the host only gets whole sizes. */
+        fractionalSizes: z.boolean().optional(),
       })
       .strict(),
     capacity: z
       .object({
-        cpu: z.number().int().min(1).max(65_536),
-        memoryGiB: z.number().int().min(1).max(1_048_576),
+        /** Sold vCPU and memory, in quarter steps (older workers send whole numbers). */
+        cpu: z.number().min(1).max(65_536).multipleOf(0.25),
+        memoryGiB: z.number().min(1).max(1_048_576).multipleOf(0.25),
         scratchGiB: z.number().int().min(1).max(1_048_576),
         instances: z.number().int().min(1).max(10_000),
         volumeGiB: z.number().int().min(0).max(1_048_576).optional(),

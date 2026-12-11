@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.27.0
+
+- Container sizes in steps of 0.25: `opencloud validate`, `opencloud deploy` and
+  `opencloud app dev start|sync|promote` accept `resources.cpu` from 0.25 to 8
+  vCPU and `resources.memoryGiB` from 0.25 to 32 GiB in steps of 0.25, and a
+  0.25 GiB `resources.scratchGiB`. A container that names no size gets the
+  platform default (0.5 vCPU, 0.5 GiB memory, 0.25 GiB scratch; a job with
+  `inputs` or `outputs` keeps 1 GiB of scratch). Updated the
+  vendored `@opencloud/contracts` and `@opencloud/compute-protocol` snapshots.
+  The CLI uploads the manifest with defaults filled in, so an installation
+  older than this platform release refuses any container that uses the new
+  sizes, including one that names no size; name a whole size (for example
+  `resources: { cpu: 1, memoryGiB: 1, scratchGiB: 1 }`) to deploy there.
+  `opencloud validate` reports a size off the 0.25 steps as `must be a
+  multiple of 0.25`.
+
 ## 3.26.0
 
 - Full OpenCloud 3.0 readiness:

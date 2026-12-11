@@ -7,7 +7,7 @@
 export interface ReadableIssue {
   /** Where the problem is, such as `containers[0].resources.cpu`; empty at the top level. */
   path: string;
-  /** What is expected there, such as `must be one of 1, 2, 4, 8`. */
+  /** What is expected there, such as `must be one of "job", "service", "worker"`. */
   message: string;
 }
 
@@ -25,6 +25,7 @@ interface Issue {
   maximum?: unknown;
   minimum?: unknown;
   inclusive?: unknown;
+  divisor?: unknown;
 }
 
 const MAX_SHOWN = 10;
@@ -97,6 +98,8 @@ function describe(issue: Issue, prefix: Array<string | number>): ReadableIssue[]
       return at(bound(issue, "most"));
     case "too_small":
       return at(bound(issue, "least"));
+    case "not_multiple_of":
+      return at(`must be a multiple of ${String(issue.divisor)}`);
     case "invalid_union": {
       if (issue.note === "No matching discriminator" && Array.isArray(issue.options) && issue.options.length) {
         return at(oneOf(issue.options));

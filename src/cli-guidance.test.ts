@@ -258,7 +258,7 @@ describe("validate", spawning, () => {
       "  - name: renderer",
       "    kind: service",
       `    image: ${image}`,
-      "    resources: { cpu: 3 }",
+      "    resources: { cpu: 3.3 }",
       "    service:",
       "      startupProbe: { path: /ready }",
       "      readinessProbe: { path: /ready }",
@@ -277,10 +277,10 @@ describe("validate", spawning, () => {
       ok: false,
       error: {
         code: "INVALID_MANIFEST",
-        message: "opencloud.yaml has 2 problems: containers[0].resources.cpu: must be one of 1, 2, 4, 8; containers[1].job.outputs.maxTotalGiB: must be a whole number",
+        message: "opencloud.yaml has 2 problems: containers[0].resources.cpu: must be a multiple of 0.25; containers[1].job.outputs.maxTotalGiB: must be a whole number",
         retryable: false,
         issues: [
-          { path: "containers[0].resources.cpu", message: "must be one of 1, 2, 4, 8" },
+          { path: "containers[0].resources.cpu", message: "must be a multiple of 0.25" },
           { path: "containers[1].job.outputs.maxTotalGiB", message: "must be a whole number" },
         ],
       },

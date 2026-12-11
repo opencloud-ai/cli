@@ -190,7 +190,7 @@ import { hintOf, withHint } from "./cli-contract-error.js";
 import { brandCliError, brandText, commandName } from "./brand.js";
 import { asksForVersion } from "./version-request.js";
 
-const CLI_VERSION = "3.26.0";
+const CLI_VERSION = "3.27.0";
 setCliVersion(CLI_VERSION);
 
 const program = new Command()
