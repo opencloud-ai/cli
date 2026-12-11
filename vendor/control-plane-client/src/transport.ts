@@ -295,6 +295,31 @@ export class ControlPlaneTransport {
     }
   }
 
+  /** Reads raw bytes of a response (for example an image blob preview). */
+  async readBytes(
+    requestPath: string,
+    options: AbortableRequestOptions = {},
+  ): Promise<ArrayBuffer> {
+    const composed = composeRequestSignal(
+      options.signal,
+      options.timeoutMs ?? this.defaultTimeoutMs,
+    );
+    try {
+      const response = await this.open(
+        "GET",
+        requestPath,
+        { ...options, headers: { accept: "*/*" } },
+        composed.signal,
+      );
+      if (!response.ok) {
+        throw apiErrorFromResponse(response, await responseBody(response));
+      }
+      return await response.arrayBuffer();
+    } finally {
+      composed.cleanup();
+    }
+  }
+
   private async open(
     method: HttpMethod,
     requestPath: string,

@@ -34,6 +34,10 @@ export const appPackageDownloadSchema = z.object({
   sha256: digest,
   bytes: z.number().int().positive().max(portabilityLimits.archiveBytes),
 }).strict();
+export const appExportImportRequestSchema = z.object({
+  sourceAppId: z.uuid(),
+  exportId: z.uuid(),
+}).strict();
 export const appExportDownloadSchema = z.object({
   id: z.uuid(),
   appId: z.uuid(),
@@ -96,9 +100,10 @@ export const appInstallManifestSchema = z
               "agentTasks",
               "email",
               "ai",
+              "containerImageBuilds",
             ]),
           )
-          .max(8),
+          .max(9),
         integrations: z.array(z.string().min(1).max(100)).max(20),
         secrets: z.array(z.string().regex(/^[A-Z][A-Z0-9_]{0,127}$/)).max(100),
       })
@@ -198,6 +203,23 @@ export const appPackageSchema = z
   .strict();
 export type AppPackage = z.infer<typeof appPackageSchema>;
 
+const uuidKeySchema = z.uuid();
+
+function validateIdentityMappingKeys(
+  mappings: Record<string, string>,
+  context: z.RefinementCtx,
+): void {
+  for (const key of Object.keys(mappings)) {
+    if (!uuidKeySchema.safeParse(key).success) {
+      context.addIssue({
+        code: "custom",
+        path: [key],
+        message: `Each identityMappings key must be an unquoted UUID; invalid key ${JSON.stringify(key)}`,
+      });
+    }
+  }
+}
+
 export const appImportReviewSchema = z.object({
   id: z.uuid(),
   name: z.string(),
@@ -209,7 +231,7 @@ export const appImportReviewSchema = z.object({
   files: z.number().int().nonnegative(),
   identities: z.array(z.uuid()),
   installerIdentities: z.array(z.uuid()),
-  identityMappings: z.record(z.uuid(), z.uuid()).default({}),
+  identityMappings: z.record(z.string(), z.uuid()).superRefine(validateIdentityMappingKeys).default({}),
   requirements: appInstallManifestSchema.shape.requirements,
   appId: z.uuid().nullable(),
   draftId: z.uuid().nullable(),
@@ -219,7 +241,7 @@ export const appImportReviewSchema = z.object({
 export const installAppPackageRequestSchema = z
   .object({
     name: z.string().trim().min(1).max(120),
-    identityMappings: z.record(z.uuid(), z.uuid()),
+    identityMappings: z.record(z.string(), z.uuid()).superRefine(validateIdentityMappingKeys),
     /** The workspace to install into. Required when the account has more than one. */
     workspaceId: z.uuid().optional(),
   })

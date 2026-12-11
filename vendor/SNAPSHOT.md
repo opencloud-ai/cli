@@ -1,5 +1,21 @@
 # Public platform snapshots
 
+## CLI 3.26.0 OpenCloud 3.0 readiness (`containers[].build`, `pro` plan, `app import from-export`, SDK 2.9.0 default)
+
+`bundler/src/index.ts` (and `index.test.ts`), `contracts/src/containers.ts` (and
+`containers.test.ts`), `contracts/src/manifest.ts` (and `manifest.test.ts`),
+`contracts/src/app-portability.ts`, `contracts/src/compute-images.ts` (and
+`compute-images.test.ts`), `contracts/src/control-plane-records.ts`,
+`contracts/src/api.ts`, `contracts/src/installation.ts`, and
+`control-plane-client/src/draft-validation.ts` (and `draft-validation.test.ts`,
+`transport.ts`) are snapshots from platform `evaluate-app-dashboard-kumo-ui`
+(on top of `b142bc521`), with `contracts/src/organisation-directory.ts`
+accepting both OpenCloud 3.0 `"pro"` and legacy 2.x `"core"`/`"scale"` workspace
+plans for backward compatibility and `contracts/src/control-plane.ts` adding
+`contracts.containerSourceBuilds`, `imagesReleasedAt`, `importAppFromExport`,
+and `computeOffOperationViews` updates. `src/sdk-version.ts` sets
+`DEFAULT_SDK_VERSION = "2.9.0"` for `opencloud init` and unpinned manifests.
+
 ## CLI 3.25.0 container app networks, rolling deploys, volume backups, and scaling rules
 
 `compute-protocol/src/index.ts` (and `index.test.ts`), `contracts/src/containers.ts`

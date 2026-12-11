@@ -725,6 +725,89 @@ test("names network APIs only in page text", async ({ ownerPage }) => {
   });
 });
 
+describe("containers declared with build from app source", () => {
+  const pinnedImage =
+    "cr.example.test/apps/11111111-1111-4111-8111-111111111111/web@sha256:" +
+    "b".repeat(64);
+
+  async function containerBuildFixture(options: { includeDockerfile?: boolean } = {}) {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "opencloud-bundler-container-build-"));
+    temporaryDirectories.push(directory);
+    await mkdir(path.join(directory, "containers/web"), { recursive: true });
+    await writeFile(
+      path.join(directory, "opencloud.yaml"),
+      `schemaVersion: 3
+appId: 11111111-1111-4111-8111-111111111111
+frontend:
+  container: web
+runtime:
+  sdk:
+    version: 2.9.0
+containers:
+  - name: web
+    kind: service
+    build:
+      dockerfile: containers/web/Dockerfile
+    service:
+      port: 8080
+      startupProbe:
+        path: /health
+      readinessProbe:
+        path: /health
+`,
+    );
+    if (options.includeDockerfile !== false) {
+      await writeFile(
+        path.join(directory, "containers/web/Dockerfile"),
+        "FROM alpine:3.20\nCMD [\"/bin/sh\"]\n",
+      );
+    }
+    return directory;
+  }
+
+  it("validates Dockerfile presence and emits resolved opencloud.json without build", async () => {
+    const directory = await containerBuildFixture();
+    const bundle = await buildBundle(directory, { containerImages: { web: pinnedImage } });
+    expect(bundle.manifest.schemaVersion).toBe(3);
+    if (bundle.manifest.schemaVersion === 3) {
+      expect(bundle.manifest.containers?.[0]).toMatchObject({ name: "web", image: pinnedImage });
+      expect(bundle.manifest.containers?.[0]).not.toHaveProperty("build");
+    }
+    expect(bundle.authoredManifest.schemaVersion).toBe(3);
+    if (bundle.authoredManifest.schemaVersion === 3) {
+      expect(bundle.authoredManifest.containers?.[0]?.build).toEqual({
+        dockerfile: "containers/web/Dockerfile",
+      });
+    }
+    const archived = await readArchivedManifest(bundle.archive);
+    expect((archived.containers as Array<Record<string, unknown>>)[0]).toMatchObject({
+      name: "web",
+      image: pinnedImage,
+    });
+    expect((archived.containers as Array<Record<string, unknown>>)[0]).not.toHaveProperty("build");
+    // Container build source stays in source.tgz, not in the served artifact bundle.
+    expect(bundle.files).toEqual(["opencloud.json"]);
+  });
+
+  it("rejects missing Dockerfile or missing containerImages without allowUnbuiltContainers", async () => {
+    const missingDockerfile = await containerBuildFixture({ includeDockerfile: false });
+    await expect(
+      buildBundle(missingDockerfile, { containerImages: { web: pinnedImage } }),
+    ).rejects.toThrow(/Container web Dockerfile containers\/web\/Dockerfile does not exist/);
+
+    const withDockerfile = await containerBuildFixture();
+    await expect(buildBundle(withDockerfile)).rejects.toThrow(/requires a built image digest/);
+
+    const localPreflight = await buildBundle(withDockerfile, { allowUnbuiltContainers: true });
+    expect(localPreflight.warnings).toEqual([
+      expect.objectContaining({
+        code: "CONTAINER_BUILT_BY_PLATFORM",
+        path: "containers/web/Dockerfile",
+      }),
+    ]);
+  });
+});
+
 async function functionFixture(
   source: string,
   extraFiles: Record<string, string> = {},

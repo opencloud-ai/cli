@@ -8,21 +8,40 @@ import type { ControlPlaneTransport } from "./transport.js";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const UNKNOWN_MANIFEST_WAIT_MS = 60 * 60_000;
+const MAX_WAIT_MS = 180 * 60_000;
+const CONTAINER_BUILD_OVERHEAD_MS = 120_000;
 
 /** Total waiting budget, spread over short requests; never an HTTP timeout. */
 export function draftValidationWaitTimeoutMs(manifest?: {
   containerCount: number;
   frontendBuild: boolean;
+  /** Per-container build timeouts (seconds) for containers declaring `build:`. */
+  containerBuildTimeoutsSeconds?: readonly number[];
 }): number {
   if (!manifest) return UNKNOWN_MANIFEST_WAIT_MS;
-  const { containerCount, frontendBuild } = manifest;
+  const { containerCount, frontendBuild, containerBuildTimeoutsSeconds } = manifest;
   if (!Number.isInteger(containerCount) || containerCount < 0 || containerCount > 10) {
     throw new RangeError("A manifest may declare zero to ten containers");
   }
+  const buildTimeouts = containerBuildTimeoutsSeconds ?? [];
+  if (buildTimeouts.length > containerCount) {
+    throw new RangeError("Container build count cannot exceed container count");
+  }
+  let containerBuildMs = 0;
+  for (const seconds of buildTimeouts) {
+    if (!Number.isInteger(seconds) || seconds < 60 || seconds > 1_800) {
+      throw new RangeError("Container build timeout must be an integer between 60 and 1800 seconds");
+    }
+    containerBuildMs += seconds * 1_000 + CONTAINER_BUILD_OVERHEAD_MS;
+  }
   if (!containerCount && !frontendBuild) return REQUEST_TIMEOUT_MS;
-  // Ten sequential five-minute image resolutions, the existing nine-minute
-  // frontend allowance, and one minute for local validation and short polls.
-  return containerCount * 300_000 + (frontendBuild ? 9 * 60_000 : 0) + 60_000;
+  // Ten sequential five-minute image resolutions, per-container source builds
+  // (timeout plus queue/verification slack), the existing nine-minute frontend
+  // allowance, and one minute for local validation and short polls.
+  return Math.min(
+    MAX_WAIT_MS,
+    containerCount * 300_000 + containerBuildMs + (frontendBuild ? 9 * 60_000 : 0) + 60_000,
+  );
 }
 
 export class DraftValidationWaitTimeoutError extends Error {
@@ -64,8 +83,8 @@ export async function waitForDraftValidation(
   } = {},
 ): Promise<ControlPlaneOperationOutput<"validateDraft">> {
   const timeoutMs = options.timeoutMs ?? UNKNOWN_MANIFEST_WAIT_MS;
-  if (!Number.isFinite(timeoutMs) || timeoutMs < REQUEST_TIMEOUT_MS || timeoutMs > UNKNOWN_MANIFEST_WAIT_MS) {
-    throw new RangeError("Validation waiting must be between 30 seconds and 60 minutes");
+  if (!Number.isFinite(timeoutMs) || timeoutMs < REQUEST_TIMEOUT_MS || timeoutMs > MAX_WAIT_MS) {
+    throw new RangeError("Validation waiting must be between 30 seconds and 180 minutes");
   }
   const deadline = Date.now() + timeoutMs;
   const requestOptions = {

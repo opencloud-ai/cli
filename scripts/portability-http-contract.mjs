@@ -19,7 +19,7 @@ const digest = createHash("sha256").update(zip).digest("hex");
 const stamp = "2026-11-09T00:00:00.000Z";
 const requests = [];
 let corruptDownload = false;
-const requirements = { capabilities: ["data"], integrations: [], secrets: [] };
+const requirements = { capabilities: ["data", "containerImageBuilds"], integrations: [], secrets: [] };
 const review = { id, name: "Portable app", sha256: digest, bytes: zip.length, state: "review", tables: 1, rows: 2764058, files: 0,
   identities: [userId], installerIdentities: [], identityMappings: {}, requirements, appId: null, draftId: null, expiresAt: stamp, error: null };
 const operation = { id, appId, deploymentId: null, type: "export_app", state: "queued", actorType: "user", actorId: userId,
@@ -53,6 +53,7 @@ const server = createServer(async (request, response) => {
       [`GET /v1/apps/${appId}/exports/${id}`, { id, appId, bytes: zip.length, sha256: digest, expiresAt: stamp, downloadUrl: `https://example.test/v1/apps/${appId}/exports/${id}/content` }],
       [`DELETE /v1/apps/${appId}/exports/${id}`, { deleted: true }],
       ["POST /v1/app-imports/from-url", review],
+      ["POST /v1/app-imports/from-export", review],
       ["POST /v1/app-install-intents", { id, manifest, expiresAt: stamp }],
       [`POST /v1/app-install-intents/${id}/package`, review],
       [`GET /v1/app-imports/${id}`, review],
@@ -109,10 +110,15 @@ try {
   await run(["import", "stage", id, "--idempotency-key", "package-stage-001"]);
   await run(["import", "from-url", manifest.archive.url, "--sha256", digest, "--bytes", "2147483648", "--idempotency-key", "package-url-001"]);
   assert.equal(requests.at(-1).body.bytes, 2147483648);
+  const fromExport = await run(["import", "from-export", "--source-app", appId, "--export", id, "--idempotency-key", "package-from-export-001"]);
+  assert.equal(fromExport.id, id);
+  assert.deepEqual(requests.at(-1).body, { sourceAppId: appId, exportId: id });
+  assert.deepEqual(fromExport.requirements.capabilities, ["data", "containerImageBuilds"]);
   const before = requests.length;
   for (const args of [
     ["upload", output],
     ["from-url", manifest.archive.url, "--sha256", digest, "--bytes", String(zip.length)],
+    ["from-export", "--source-app", appId, "--export", id],
     ["stage", id],
     ["install", id, "--name", "Imported"],
     ["publish", id, "--no-follow"],

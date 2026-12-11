@@ -1,5 +1,29 @@
 # Changelog
 
+## 3.26.0
+
+- Full OpenCloud 3.0 readiness:
+  - Added source-built container support (`containers[].build` in `opencloud.yaml`):
+    - Updated vendored `@opencloud/contracts`, `@opencloud/bundler`, and
+      `@opencloud/control-plane-client` snapshots so `opencloud validate`,
+      `opencloud deploy`, and `opencloud app dev start|sync|promote` accept
+      authored `containers[].build` (`dockerfile`, `context`, `target`, `args`,
+      `timeoutSeconds`, `noCache`), report `CONTAINER_BUILT_BY_PLATFORM` during
+      local validation, check installation `capabilities.compute.imageBuilds`
+      and `/version` `contracts.containerSourceBuilds`, budget validation wait
+      timeouts for container builds, and use the server's validated artifact
+      digest after server-side builds.
+  - Added `opencloud app import from-export --source-app <app-id> --export <export-id> --idempotency-key <key>`
+    to stage a new import directly from a completed export on an app you own in
+    the same installation (`POST /v1/app-imports/from-export`), and added
+    `"containerImageBuilds"` to portable app capability requirements.
+  - Updated workspace plan parsing to accept OpenCloud 3.0 `"pro"` alongside
+    legacy `"core"`, `"scale"`, `"free"`, and `"enterprise"` workspace plans,
+    and added `imagesReleasedAt` on deployment records.
+  - Bumped the default SDK version for `opencloud init` and unpinned manifests
+    from `2.3.0` to `2.9.0`. Existing manifests with an explicit
+    `runtime.sdk.version` pin remain unchanged.
+
 ## 3.25.0
 
 - Added full Container Compute ADR 0009 contract support (private app networks,

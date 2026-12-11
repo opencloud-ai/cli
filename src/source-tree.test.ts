@@ -110,9 +110,15 @@ describe("source files outside the app bundle", () => {
     expect(sourceOnlyNote(many, false)).toBe(
       `Also kept with the app's source, which its admins can download (not part of the app): ${many.slice(0, 10).join(", ")} and 3 more. Add files you want to keep private to .gitignore.`,
     );
-    // A frontend OpenCloud builds can read any uploaded file.
+    // A frontend or container OpenCloud builds can read any uploaded file.
     expect(sourceOnlyNote(["package.json"], true)).toBe(
       "Also kept with the app's source, which its admins can download (not part of the app unless its frontend build uses them): package.json. Add files you want to keep private to .gitignore.",
+    );
+    expect(sourceOnlyNote(["containers/web/Dockerfile"], false, true)).toBe(
+      "Also kept with the app's source, which its admins can download (not part of the app unless its container build uses them): containers/web/Dockerfile. Add files you want to keep private to .gitignore.",
+    );
+    expect(sourceOnlyNote(["package.json", "containers/web/Dockerfile"], true, true)).toBe(
+      "Also kept with the app's source, which its admins can download (not part of the app unless its frontend or container build uses them): package.json, containers/web/Dockerfile. Add files you want to keep private to .gitignore.",
     );
     expect(sourceOnlyNote([], false)).toBeNull();
   });

@@ -22,11 +22,11 @@ describe("mutation journal compatibility", () => {
     const drifted = { get: vi.fn().mockResolvedValue(version({ cliMutationJournal: 1, pinnedDraftValidation: 2, releaseSource: "yes", platformBuilds: 1 })) };
     await expect(assertMutationJournalCompatibility(drifted)).resolves.toBeUndefined();
     await expect(releaseContracts(drifted)).resolves.toEqual({
-      releaseSource: false, deployPreconditions: false, platformBuilds: true, pinnedDraftValidation: false,
+      releaseSource: false, deployPreconditions: false, platformBuilds: true, containerSourceBuilds: false, pinnedDraftValidation: false,
     });
     const odd = { get: vi.fn().mockResolvedValue({ version: "x", contracts: ["cliMutationJournal"] }) };
     await expect(assertMutationJournalCompatibility(odd)).rejects.toMatchObject({ code: "CLI_MUTATION_JOURNAL_UNSUPPORTED" });
-    await expect(releaseContracts({ get: vi.fn().mockResolvedValue(version({ cliMutationJournal: 1, pinnedDraftValidation: 1 })) }))
-      .resolves.toMatchObject({ pinnedDraftValidation: true });
+    await expect(releaseContracts({ get: vi.fn().mockResolvedValue(version({ cliMutationJournal: 1, pinnedDraftValidation: 1, containerSourceBuilds: 1 })) }))
+      .resolves.toMatchObject({ pinnedDraftValidation: true, containerSourceBuilds: true });
   });
 });

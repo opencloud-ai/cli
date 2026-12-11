@@ -129,8 +129,8 @@ try {
   );
   assert.equal(manifest.schemaVersion, 3);
   assert.equal("version" in manifest, false);
-  // CLI 3.20's default, which every supported OpenCloud installs.
-  assert.equal(manifest.runtime.sdk.version, "2.3.0");
+  // OpenCloud 3.0 default SDK version.
+  assert.equal(manifest.runtime.sdk.version, "2.9.0");
 
   const containerApp = path.join(consumer, "container-app");
   await mkdir(containerApp);

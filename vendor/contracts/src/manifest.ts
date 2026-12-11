@@ -2,7 +2,12 @@ import { z } from "zod";
 import { dataSearchDeclarationsSchema } from "./data-search.js";
 import { CronExpressionParser } from "cron-parser";
 import { agentTaskDefinitionSchema } from "./agent-tasks.js";
-import { containerDefinitionsSchema, containerDeployStrategySchema, containerNameSchema } from "./containers.js";
+import {
+  authoredContainerDefinitionsSchema,
+  containerDefinitionsSchema,
+  containerDeployStrategySchema,
+  containerNameSchema,
+} from "./containers.js";
 import { appRoutesSchema, compileAppRoutes, matchAppRoute, parseAppRouteRequest, AppRouteError } from "./app-routes.js";
 import {
   alertAggregationSchema,
@@ -446,12 +451,46 @@ export const openCloudManifestV3Schema = z
   })
   .strict();
 
-export const openCloudManifestSchema = z
-  .discriminatedUnion("schemaVersion", [
-    openCloudManifestV2Schema,
-    openCloudManifestV3Schema,
-  ])
-  .superRefine((manifest, context) => {
+export const authoredOpenCloudManifestV3Schema = z
+  .object({
+    schemaVersion: z.literal(3),
+    appId: z.uuid(),
+    ...openCloudManifestFields,
+    frontend: z.union([
+      openCloudManifestFields.frontend,
+      z.object({ container: containerNameSchema }).strict(),
+    ]),
+    containers: authoredContainerDefinitionsSchema.optional(),
+    deploy: z
+      .object({
+        containerStrategy: containerDeployStrategySchema.default("replace"),
+      })
+      .strict()
+      .optional(),
+    routes: appRoutesSchema.optional(),
+    provides: z
+      .object({ integration: providedIntegrationSchema })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+const rawOpenCloudManifestSchema = z.discriminatedUnion("schemaVersion", [
+  openCloudManifestV2Schema,
+  openCloudManifestV3Schema,
+]);
+
+const rawAuthoredOpenCloudManifestSchema = z.discriminatedUnion("schemaVersion", [
+  openCloudManifestV2Schema,
+  authoredOpenCloudManifestV3Schema,
+]);
+
+function refineOpenCloudManifest(
+  manifest:
+    | z.infer<typeof rawOpenCloudManifestSchema>
+    | z.infer<typeof rawAuthoredOpenCloudManifestSchema>,
+  context: z.RefinementCtx,
+): void {
     if (manifest.schemaVersion === 3) {
       const containers = manifest.containers ?? [];
       const serviceNames = new Set(containers.filter(definition => definition.kind === "service").map(definition => definition.name));
@@ -888,11 +927,24 @@ export const openCloudManifestSchema = z
         }
       },
     );
-  });
+}
+
+export const openCloudManifestSchema = rawOpenCloudManifestSchema.superRefine(
+  refineOpenCloudManifest,
+);
+
+export const authoredOpenCloudManifestSchema =
+  rawAuthoredOpenCloudManifestSchema.superRefine(refineOpenCloudManifest);
 
 export type OpenCloudManifest = z.infer<typeof openCloudManifestSchema>;
 export type OpenCloudManifestV2 = z.infer<typeof openCloudManifestV2Schema>;
 export type OpenCloudManifestV3 = z.infer<typeof openCloudManifestV3Schema>;
+export type AuthoredOpenCloudManifest = z.infer<
+  typeof authoredOpenCloudManifestSchema
+>;
+export type AuthoredOpenCloudManifestV3 = z.infer<
+  typeof authoredOpenCloudManifestV3Schema
+>;
 export type OpenCloudMigration = z.infer<typeof migrationSchema>;
 export type FilesAccess = z.infer<typeof filesAccessSchema>;
 export type FunctionAccess = z.infer<typeof functionAccessSchema>;
@@ -914,7 +966,7 @@ export type CustomMetricDefinition = z.infer<
 >;
 export type ManifestAlertRule = z.infer<typeof manifestAlertRuleSchema>;
 
-export function parseManifest(value: unknown): OpenCloudManifest {
+function assertNoLegacyManifestFields(value: unknown): void {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     const manifest = value as Record<string, unknown>;
     if ("storage" in manifest) {
@@ -954,5 +1006,46 @@ export function parseManifest(value: unknown): OpenCloudManifest {
       }
     }
   }
+}
+
+export function parseManifest(value: unknown): OpenCloudManifest {
+  assertNoLegacyManifestFields(value);
   return openCloudManifestSchema.parse(value);
+}
+
+export function parseAuthoredManifest(
+  value: unknown,
+): AuthoredOpenCloudManifest {
+  assertNoLegacyManifestFields(value);
+  return authoredOpenCloudManifestSchema.parse(value);
+}
+
+/**
+ * Turns an authored manifest (whose containers may declare `build:`) plus
+ * resolved digest-pinned image references into the canonical stored
+ * `OpenCloudManifest` (where every container carries `image:` and no `build:`).
+ */
+export function resolveAuthoredManifest(
+  manifest: AuthoredOpenCloudManifest,
+  builtImages: Readonly<Record<string, string>> = {},
+): OpenCloudManifest {
+  if (manifest.schemaVersion !== 3 || !manifest.containers?.length) {
+    return parseManifest(manifest);
+  }
+  const containers = manifest.containers.map((definition) => {
+    const { build, image, ...rest } = definition;
+    if (build) {
+      const resolvedImage = Object.hasOwn(builtImages, definition.name)
+        ? builtImages[definition.name]
+        : undefined;
+      if (!resolvedImage) {
+        throw new Error(
+          `Container "${definition.name}" declares build, which requires a built image digest before bundling. Validate the draft through OpenCloud on an installation with hosted image builds, or pass resolved containerImages to buildBundle.`,
+        );
+      }
+      return { ...rest, image: resolvedImage };
+    }
+    return { ...rest, image };
+  });
+  return parseManifest({ ...manifest, containers });
 }

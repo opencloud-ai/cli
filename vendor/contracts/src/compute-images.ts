@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { containerNameSchema } from "./containers.js";
 import type { ControlPlaneOperation, McpOperationMetadata } from "./control-plane.js";
 
 function op<I extends z.ZodType, O extends z.ZodType>(definition: ControlPlaneOperation<I, O>) {
@@ -113,6 +114,98 @@ export const containerImageDeleteTagResponseSchema = z
   .strict();
 export type ContainerImageDeleteTagResponse = z.infer<typeof containerImageDeleteTagResponseSchema>;
 
+export const containerImageClearCacheResponseSchema = z
+  .object({
+    clearedApps: z.number().int().min(0),
+    clearedManifests: z.number().int().min(0),
+    freedBytes: integerQuantity,
+    skippedAppIds: z.array(uuid),
+  })
+  .strict();
+export type ContainerImageClearCacheResponse = z.infer<typeof containerImageClearCacheResponseSchema>;
+
+export const containerImageStateSchema = z.enum([
+  "live",
+  "quick_revert",
+  "older",
+  "in_use",
+  "unused",
+  "workspace",
+]);
+export type ContainerImageState = z.infer<typeof containerImageStateSchema>;
+
+export const containerImageInUseReasonSchema = z.enum([
+  "running_job",
+  "dev_session",
+  "draft_validation",
+  "pinned",
+]);
+export type ContainerImageInUseReason = z.infer<typeof containerImageInUseReasonSchema>;
+
+export const containerImageStorageBreakdownSchema = z
+  .object({
+    liveBytes: integerQuantity,
+    previousBytes: integerQuantity,
+    otherBytes: integerQuantity,
+  })
+  .strict();
+export type ContainerImageStorageBreakdown = z.infer<typeof containerImageStorageBreakdownSchema>;
+
+export const containerImageEntrySchema = z
+  .object({
+    manifestId: uuid,
+    repositoryId: uuid,
+    repository: z.string(),
+    shortName: z.string(),
+    repositoryKind: z.enum(["workspace", "app", "retained"]),
+    appId: uuid.nullable(),
+    appName: z.string().nullable(),
+    tags: z.array(z.string()),
+    digest: digestSchema,
+    reference: z.string(),
+    sourceReference: z.string().nullable(),
+    compressedBytes: integerQuantity,
+    unpackedBytes: integerQuantity,
+    os: z.string().nullable(),
+    architecture: z.string().nullable(),
+    verified: z.boolean(),
+    verifiedAt: isoTimestamp.nullable(),
+    pinned: z.boolean(),
+    activeDeployment: z.boolean(),
+    state: containerImageStateSchema,
+    releaseId: uuid.nullable(),
+    releaseVersion: z.string().nullable(),
+    inUseReason: containerImageInUseReasonSchema.nullable(),
+    expiresAt: isoTimestamp.nullable(),
+    buildId: uuid.nullable(),
+    createdAt: isoTimestamp,
+    updatedAt: isoTimestamp,
+  })
+  .strict();
+export type ContainerImageEntry = z.infer<typeof containerImageEntrySchema>;
+
+export const containerImageOverviewResponseSchema = z
+  .object({
+    registryHost: z.string().nullable(),
+    namespace: z.string(),
+    storedBytes: integerQuantity,
+    quotaBytes: integerQuantity.nullable(),
+    includedBytes: integerQuantity,
+    cacheBytes: integerQuantity,
+    storageBreakdown: containerImageStorageBreakdownSchema,
+    appNames: z.record(uuid, z.string()),
+    images: z.array(containerImageEntrySchema),
+  })
+  .strict();
+export type ContainerImageOverviewResponse = z.infer<typeof containerImageOverviewResponseSchema>;
+
+export const containerImageDeleteManifestResponseSchema = z
+  .object({
+    deleted: z.literal(true),
+  })
+  .strict();
+export type ContainerImageDeleteManifestResponse = z.infer<typeof containerImageDeleteManifestResponseSchema>;
+
 export const workspaceRegistryTokenScopeSchema = z.enum(["pull", "pull,push"]);
 export type WorkspaceRegistryTokenScope = z.infer<typeof workspaceRegistryTokenScopeSchema>;
 
@@ -226,6 +319,34 @@ export const containerImageBuildLogsResponseSchema = z
   .strict();
 export type ContainerImageBuildLogsResponse = z.infer<typeof containerImageBuildLogsResponseSchema>;
 
+export const containerImageBuildSourceKindSchema = z.enum(["manual", "draft_source"]);
+export type ContainerImageBuildSourceKind = z.infer<typeof containerImageBuildSourceKindSchema>;
+
+export const containerImageBuildLineageEntrySchema = z
+  .object({
+    buildId: uuid,
+    appId: uuid,
+    containerName: containerNameSchema,
+    sourceKind: z.literal("draft_source"),
+    sourceDockerfilePath: z.string().min(1).max(256),
+    sourceContextPath: z.string().min(1).max(256),
+    sourceFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    imageDigest: z.string().nullable(),
+    targetRepository: z.string(),
+    targetTag: z.string(),
+    status: containerImageBuildStatusSchema,
+    createdAt: isoTimestamp,
+  })
+  .strict();
+export type ContainerImageBuildLineageEntry = z.infer<typeof containerImageBuildLineageEntrySchema>;
+
+export const containerImageBuildLineageResponseSchema = z
+  .object({
+    builds: z.array(containerImageBuildLineageEntrySchema),
+  })
+  .strict();
+export type ContainerImageBuildLineageResponse = z.infer<typeof containerImageBuildLineageResponseSchema>;
+
 const workspacePath = z.object({ workspaceId: uuid }).strict();
 const appPath = z.object({ appId: uuid }).strict();
 
@@ -241,6 +362,28 @@ export const computeImageControlPlaneOperations = {
     output: containerImageCatalogResponseSchema,
     idempotency: "none",
   }),
+  getWorkspaceImagesOverview: op({
+    auth: "user",
+    scopes: [],
+    method: "GET",
+    path: "/v1/workspaces/{workspaceId}/images/overview",
+    summary: "Read workspace container images overview",
+    description: "Read per-image retention states, deduplicated live/previous/other storage breakdown, and uncounted build cache size for the Images dashboard.",
+    input: workspacePath,
+    output: containerImageOverviewResponseSchema,
+    idempotency: "none",
+  }),
+  deleteWorkspaceImageManifest: op({
+    auth: "user",
+    scopes: [],
+    method: "DELETE",
+    path: "/v1/workspaces/{workspaceId}/images/manifests/{manifestId}",
+    summary: "Delete an unused workspace container image",
+    description: "Delete an unused or workspace-pushed container image immediately. Images used by live/kept releases, jobs, dev sessions, or drafts are refused.",
+    input: workspacePath.extend({ manifestId: uuid }),
+    output: containerImageDeleteManifestResponseSchema,
+    idempotency: "none",
+  }),
   deleteWorkspaceImageTag: op({
     auth: "user",
     scopes: [],
@@ -251,6 +394,19 @@ export const computeImageControlPlaneOperations = {
     input: workspacePath.extend({ body: containerImageDeleteTagBodySchema }),
     bodyKey: "body",
     output: containerImageDeleteTagResponseSchema,
+    idempotency: "none",
+  }),
+  clearWorkspaceImageCache: op({
+    auth: "user",
+    scopes: [],
+    method: "DELETE",
+    path: "/v1/workspaces/{workspaceId}/images/cache",
+    summary: "Clear workspace container build cache",
+    description: "Clear BuildKit layer caches for apps in this workspace (or one specified app). Apps with an active build are skipped.",
+    input: workspacePath.extend({
+      query: z.object({ appId: uuid.optional() }).strict().optional(),
+    }),
+    output: containerImageClearCacheResponseSchema,
     idempotency: "none",
   }),
   listWorkspaceRegistryTokens: op({
@@ -296,6 +452,17 @@ export const computeImageControlPlaneOperations = {
     description: "List recent microVM container image builds for this workspace.",
     input: workspacePath,
     output: containerImageBuildsListResponseSchema,
+    idempotency: "none",
+  }),
+  listWorkspaceImageBuildLineage: op({
+    auth: "user",
+    scopes: [],
+    method: "GET",
+    path: "/v1/workspaces/{workspaceId}/images/builds/lineage",
+    summary: "List workspace container image build source lineage",
+    description: "List app-source Dockerfile lineage metadata for recent workspace container image builds triggered by draft validation.",
+    input: workspacePath,
+    output: containerImageBuildLineageResponseSchema,
     idempotency: "none",
   }),
   createWorkspaceImageBuild: op({
@@ -355,6 +522,28 @@ export const computeImageControlPlaneOperations = {
     idempotency: "none",
     mcp: tool("list_container_images", "List app container images", true),
   }),
+  getAppImagesOverview: op({
+    auth: "bearer",
+    scopes: ["app:observe"],
+    method: "GET",
+    path: "/v1/apps/{appId}/images/overview",
+    summary: "Read app container images overview",
+    description: "Read per-image retention states, workspace storage breakdown, and app build cache size for the app Images page.",
+    input: appPath,
+    output: containerImageOverviewResponseSchema,
+    idempotency: "none",
+  }),
+  deleteAppImageManifest: op({
+    auth: "bearer",
+    scopes: ["app:configure"],
+    method: "DELETE",
+    path: "/v1/apps/{appId}/images/manifests/{manifestId}",
+    summary: "Delete an unused app container image",
+    description: "Delete an unused image under apps/<appId>/* immediately. Images used by live/kept releases, jobs, dev sessions, or drafts are refused.",
+    input: appPath.extend({ manifestId: uuid }),
+    output: containerImageDeleteManifestResponseSchema,
+    idempotency: "none",
+  }),
   deleteContainerImageTag: op({
     auth: "bearer",
     scopes: ["app:configure"],
@@ -368,13 +557,24 @@ export const computeImageControlPlaneOperations = {
     idempotency: "none",
     mcp: tool("delete_container_image_tag", "Delete an app container image tag", false, "Delete an unused tag under apps/<appId>/* to reclaim workspace image storage quota. Digest-pinned active deployments remain protected until released."),
   }),
+  clearAppImageCache: op({
+    auth: "bearer",
+    scopes: ["app:configure"],
+    method: "DELETE",
+    path: "/v1/apps/{appId}/images/cache",
+    summary: "Clear app container build cache",
+    description: "Clear the BuildKit layer cache for this app. Skips clearing while an image build is actively running for the app.",
+    input: appPath,
+    output: containerImageClearCacheResponseSchema,
+    idempotency: "none",
+  }),
   buildContainerImage: op({
     auth: "bearer",
     scopes: ["app:configure"],
     method: "POST",
     path: "/v1/apps/{appId}/images/builds",
     summary: "Build a container image for an app",
-    description: "Start an ephemeral microVM Dockerfile build targeting cr.<installation>/apps/<appId>/<name>:<tag>. Supply either files (a JSON object mapping relative paths like {\"Dockerfile\": \"...\", \"server.py\": \"...\"} to UTF-8 file contents — recommended when no local shell/tar is available) or contextTarGzBase64 (base64-encoded .tar.gz archive). Returns buildId, status, and verified immutable digest once complete.",
+    description: "Start a manual ephemeral microVM Dockerfile build targeting cr.<installation>/apps/<appId>/<name>:<tag>. For app-owned containers, prefer placing Dockerfiles in app source under containers/<name>/ and declaring containers[].build in opencloud.yaml so draft validation builds and caches images automatically and keeps Dockerfiles browsable in Files. Use this manual tool for standalone builds, contexts over 50 MiB, or prebuilt images outside a draft. Supply either files (a JSON object mapping relative paths like {\"Dockerfile\": \"...\", \"server.py\": \"...\"} to UTF-8 file contents — recommended when no local shell/tar is available) or contextTarGzBase64 (base64-encoded .tar.gz archive). Returns buildId, status, and verified immutable digest once complete.",
     input: appPath.extend({ body: containerImageBuildCreateBodySchema }),
     bodyKey: "body",
     output: containerImageBuildSchema,
@@ -383,7 +583,7 @@ export const computeImageControlPlaneOperations = {
       "build_container_image",
       "Build a container image for an app",
       false,
-      "Start an ephemeral microVM Dockerfile build targeting cr.<installation>/apps/<appId>/<name>:<tag>. Supply either body.files (a map of relative POSIX paths like {\"Dockerfile\": \"...\", \"server.py\": \"...\"} to UTF-8 text contents — no shell or tar needed) or body.contextTarGzBase64 (base64 .tar.gz archive). Poll get_container_image_build until status is succeeded, then pin the returned imageDigest in opencloud.yaml.",
+      "Start a manual ephemeral microVM Dockerfile build targeting cr.<installation>/apps/<appId>/<name>:<tag>. For app-owned containers under 50 MiB, prefer putting Dockerfiles under containers/<name>/ and declaring containers[].build in opencloud.yaml so validate_draft builds and caches images automatically. For manual or standalone builds, supply either body.files (a map of relative POSIX paths like {\"Dockerfile\": \"...\", \"server.py\": \"...\"} to UTF-8 text contents — no shell or tar needed) or body.contextTarGzBase64 (base64 .tar.gz archive). Poll get_container_image_build until status is succeeded, then pin the returned imageDigest in opencloud.yaml.",
     ),
   }),
   listContainerImageBuilds: op({
@@ -397,6 +597,17 @@ export const computeImageControlPlaneOperations = {
     output: containerImageBuildsListResponseSchema,
     idempotency: "none",
     mcp: tool("list_container_image_builds", "List app container image builds", true),
+  }),
+  listContainerImageBuildLineage: op({
+    auth: "bearer",
+    scopes: ["app:observe"],
+    method: "GET",
+    path: "/v1/apps/{appId}/images/builds/lineage",
+    summary: "List app container image build source lineage",
+    description: "List app-source Dockerfile lineage metadata for container image builds triggered by draft validation for this app.",
+    input: appPath,
+    output: containerImageBuildLineageResponseSchema,
+    idempotency: "none",
   }),
   getContainerImageBuild: op({
     auth: "bearer",

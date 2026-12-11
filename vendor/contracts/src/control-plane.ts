@@ -7,7 +7,7 @@ export * from "./compute-files.js";
 import { computeUsageSchema } from "./containers.js";
 import { computeFeedEventSchema, computeLogCoordinatesSchema, computeLogFilterFields, computeLogObservationSchema, computeSourceFreshnessSetSchema } from "./compute-observation.js";
 export * from "./compute-observation.js";
-import { appExportDownloadSchema, appImportReviewSchema, appInstallManifestSchema, appPackageDownloadSchema, installAppPackageRequestSchema, publicHttpsUrlSchema } from "./app-portability.js";
+import { appExportDownloadSchema, appExportImportRequestSchema, appImportReviewSchema, appInstallManifestSchema, appPackageDownloadSchema, installAppPackageRequestSchema, publicHttpsUrlSchema } from "./app-portability.js";
 export * from "./app-portability.js";
 import { agentTaskRangeSchema, agentTaskHistoryQuerySchema, agentTasksOverviewSchema,
   agentTaskRunsPageSchema, agentTaskRunDetailSchema, agentTaskActivitySchema } from "./agent-task-dashboard.js";
@@ -191,6 +191,8 @@ const platformVersionOutput = z.object({
     deployPreconditions: z.literal(1).optional(),
     /** Validation builds frontends that declare frontend.build. */
     platformBuilds: z.literal(1).optional(),
+    /** Validation builds containers that declare containers[].build. */
+    containerSourceBuilds: z.literal(1).optional(),
     /** Validation honours expectedRevision: a request joins that revision's
      * run and answers DRAFT_VALIDATION_IN_PROGRESS while it lasts. Without
      * it, keep the earlier flow: a long wait, retrying FRONTEND_BUILD_BUSY. */
@@ -532,6 +534,7 @@ export const controlPlaneDeploymentSchema = z
     error: jsonObject.nullable(),
     createdAt: z.string(),
     activatedAt: z.string().nullable(),
+    imagesReleasedAt: z.string().nullable().optional(),
     source: z
       .object({
         sha256,
@@ -3161,7 +3164,13 @@ getAiConnectionModels: operation({
     method:"POST",path:"/v1/app-imports/from-url",summary:"Inspect a full app ZIP from HTTPS",
     description:"Streams a reachable HTTPS ZIP into private staging, verifying its expected size and SHA-256 before full validation. Does not create or publish an app.",
     auth:"user",scopes:[],input:z.object({body:appPackageDownloadSchema}),bodyKey:"body",output:appImportReviewSchema,idempotency:"required",
-    mcp:{toolName:"import_app",title:"Import full app package",description:"Stage a complete app ZIP from a reachable HTTPS URL, pinned to its SHA-256 and size. Treat the URL as private and never share it. Review all identity mappings before install_app_import; publication and automation are separate explicit actions. For a local file use get_app_import_upload or the CLI.",readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:true},
+    mcp:{toolName:"import_app",title:"Import full app package",description:"Stage a complete app ZIP from a publicly reachable HTTPS URL without cookies or authentication, pinned to its SHA-256 and size. For an export created on this installation, use import_app_from_export with sourceAppId and exportId instead; for a local ZIP, use get_app_import_upload (/new-app) or the CLI. Treat the URL as private and never share it. Review all identity mappings before install_app_import; publication and automation are separate explicit actions.",readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:true},
+  }),
+  importAppFromExport: operation({
+    method:"POST",path:"/v1/app-imports/from-export",summary:"Inspect a full app ZIP from a ready export",
+    description:"Streams an authorized ready export ZIP from this installation into private staging, verifying its stored size and SHA-256 before full validation. Does not create or publish an app.",
+    auth:"user",scopes:[],input:z.object({body:appExportImportRequestSchema}),bodyKey:"body",output:appImportReviewSchema,idempotency:"required",
+    mcp:{toolName:"import_app_from_export",title:"Import from app export",description:"Stage a complete app ZIP directly from an existing ready export on this installation using sourceAppId and exportId from export_app. Requires owner access on the source app. After staging, review identity mappings and call install_app_import (targeting any workspace where you can create apps) and publish_app_import.",readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
   }),
   getAppImport: operation({
     method:"GET",path:"/v1/app-imports/{importId}",summary:"Get an app import",description:"Returns the importing account's review and installation progress.",
@@ -3171,7 +3180,7 @@ getAiConnectionModels: operation({
   installAppImport: operation({
     method:"POST",path:"/v1/app-imports/{importId}/install",summary:"Install a full app copy",description:"Creates one new private app and editable draft. Original data remains staged until publication; all identities must be mapped explicitly.",
     auth:"user",scopes:[],input:z.object({importId:uuid,body:installAppPackageRequestSchema}),bodyKey:"body",output:appImportReviewSchema,idempotency:"required",
-    mcp:{toolName:"install_app_import",title:"Install full app copy",description:"Install a reviewed package in your account as a new private draft with complete staged data. Never overwrites an existing app.",readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
+    mcp:{toolName:"install_app_import",title:"Install full app copy",description:"Install a reviewed package as a new private draft with complete staged data. Never overwrites an existing app. With more than one workspace, pass workspaceId (from list_workspaces) for the workspace the person chose.",readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
   }),
   deleteAppImport: operation({
     method:"DELETE",path:"/v1/app-imports/{importId}",summary:"Discard an uploaded package",description:"Deletes an uninstalled upload. Delete an installed draft's app to discard its staged data.",
@@ -3744,12 +3753,12 @@ getAiConnectionModels: operation({
     path: "/v1/apps/{appId}/drafts/{draftId}/validate",
     summary: "Validate a draft",
     description:
-      "Runs the canonical bundler and records an authoritative digest.",
+      "Runs the canonical bundler, builds any declared containers[].build images when their build context changes, and records an authoritative digest.",
     auth: "bearer",
     scopes: ["app:deploy"],
     input: draftPath.extend({
       body: z.object({
-        expectedRevision: z.number().int().positive().optional().describe("Validate only this exact draft revision. The request then waits at most 25 seconds and otherwise returns HTTP 429 DRAFT_VALIDATION_IN_PROGRESS (retryable) with the revision; repeat with it to join the same validation. Without it, the earlier contract applies: up to 70 seconds, then HTTP 429 FRONTEND_BUILD_BUSY (retryable) while the work continues."),
+        expectedRevision: z.number().int().positive().optional().describe("Validate only this exact draft revision. The request then waits at most 25 seconds and otherwise returns HTTP 429 DRAFT_VALIDATION_IN_PROGRESS (retryable) with the revision; repeat with it to join the same validation. Without it, the earlier contract applies: up to 70 seconds, then HTTP 429 FRONTEND_BUILD_BUSY, CONTAINER_BUILD_IN_PROGRESS, or CONTAINER_BUILD_BUSY (retryable) while the work continues."),
         version: z
           .string()
           .min(1)
@@ -4441,7 +4450,7 @@ getAiConnectionModels: operation({
     method: "POST",
     path: "/v1/apps/{appId}/deployments/{deploymentId}/rollback",
     summary: "Roll back an app",
-    description: "Restores a previously active deployment.",
+    description: "Restores a previously active deployment. Container releases keep images for the live release plus 4 previous releases; older releases return 409 ROLLBACK_RELEASE_EXPIRED.",
     auth: "bearer",
     scopes: ["app:rollback"],
     input: deploymentPath,
@@ -4450,7 +4459,7 @@ getAiConnectionModels: operation({
     mcp: {
       toolName: "rollback_app",
       title: "Roll back app",
-      description: "Restore a previously active immutable deployment.",
+      description: "Restore a previously active immutable deployment (returns 409 ROLLBACK_RELEASE_EXPIRED if a container release's images have already been cleared under retention).",
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: false,
@@ -4935,6 +4944,7 @@ getAiConnectionModels: operation({
       body: z.object({ scope: z.enum(["all", "database", "volumes"]).optional() }).optional(),
     }),
     output: controlPlaneOperationSchema,
+    bodyKey: "body",
     idempotency: "required",
     mcp: {
       toolName: "restore_backup",
@@ -5775,6 +5785,16 @@ export const computeOffOperationViews: { readonly [K in ControlPlaneOperationId]
   },
   queryLogs: {
     input: controlPlaneOperations.queryLogs.input.extend({ body: appLogsQueryBodySchema(false) }),
+  },
+  rollbackDeployment: {
+    mcpDescription: "Restore a previously active immutable deployment.",
+  },
+  listBackups: {
+    output: z.array(backupOutput.omit({ volumes: true })).max(100),
+  },
+  restoreBackup: {
+    input: appPath.extend({ backupId: uuid }),
+    mcpDescription: "Restore an app database to a selected backup.",
   },
 };
 

@@ -109,14 +109,21 @@ export function sourceOnlyFiles(
 export function sourceOnlyNote(
   files: readonly string[],
   platformBuilt: boolean,
+  containerBuilt = false,
 ): string | null {
   if (!files.length) return null;
   const more = files.length - SOURCE_ONLY_NOTE_LIMIT;
+  const scopeNote =
+    platformBuilt && containerBuilt
+      ? "(not part of the app unless its frontend or container build uses them)"
+      : platformBuilt
+        ? "(not part of the app unless its frontend build uses them)"
+        : containerBuilt
+          ? "(not part of the app unless its container build uses them)"
+          : "(not part of the app)";
   return (
     "Also kept with the app's source, which its admins can download " +
-    (platformBuilt
-      ? "(not part of the app unless its frontend build uses them)"
-      : "(not part of the app)") +
+    scopeNote +
     `: ${files.slice(0, SOURCE_ONLY_NOTE_LIMIT).join(", ")}` +
     `${more > 0 ? ` and ${more} more` : ""}. Add files you want to keep private to .gitignore.`
   );

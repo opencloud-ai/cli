@@ -97,6 +97,11 @@ const server = createServer(async (request, response) => {
     if (workspacesMode === "forbidden") {
       return send(403, { message: "Forbidden" });
     }
+    if (workspacesMode === "proPlan") {
+      return send(200, workspaces.map((entry, idx) =>
+        idx === 1 ? { ...entry, organisation: { ...entry.organisation, name: "Beta Pro", plan: "pro" } } : entry,
+      ));
+    }
     return send(200, workspaces);
   }
   if (request.method === "GET" && request.url === "/v1/organisations") {
@@ -477,7 +482,12 @@ try {
   const currentAfterClear = await run(["workspace", "current"]);
   assert.equal(currentAfterClear.pinned, null);
 
-  // 7. Fallback to /v1/organisations on 404 and unverified workspace use on 403/404
+  // 7. OpenCloud 3.0 "pro" plan parses alongside legacy "core", fallback to /v1/organisations on 404, and unverified workspace use on 403/404
+  workspacesMode = "proPlan";
+  const proList = await run(["workspace", "list"]);
+  assert.equal(proList.workspaces.length, 2);
+  assert.equal(proList.workspaces[1].plan, "pro");
+
   workspacesMode = "legacy404";
   const legacyList = await run(["workspace", "list"]);
   assert.equal(legacyList.workspaces.length, 2);

@@ -16,7 +16,8 @@ export const installationCapabilitiesSchema = z
     platformAi: z.boolean().default(false),
     /** App AI may use subscription sign-ins, not only provider API keys. */
     appAiSubscriptionConnections: z.boolean().default(true),
-    /** Organisations can start a metered Cloud subscription (per person). */
+    /** Organisations can start a Cloud subscription: a flat monthly fee per
+     * organisation plus metered usage beyond the included amounts. */
     organisationBilling: z.boolean().default(false),
     /** Supported runtime modes; payer eligibility and feature flags are separate. */
     compute: computeInstallationCapabilitiesSchema.prefault({}),

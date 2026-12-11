@@ -122,25 +122,54 @@ export function normalizeComputeResources(resources: ContainerResources): Comput
 
 const uniqueNames = <T extends z.ZodType<string>>(schema: T, maximum: number) =>
   z.array(schema).max(maximum).refine(values => new Set(values).size === values.length, "Names must be unique");
-const containerEnvironmentNameSchema = computeEnvironmentNameSchema.refine(
-  name => name !== "PORT" && !name.startsWith("OPENCLOUD_") && !name.startsWith("SUPABASE_"),
-  "Environment name is reserved by OpenCloud",
-);
+function validateRecordKeys(
+  entries: Record<string, unknown>,
+  context: z.RefinementCtx,
+  reservedMessage: string,
+  check: (key: string) => boolean,
+): void {
+  if (Object.keys(entries).length > 64) {
+    context.addIssue({
+      code: "custom",
+      message: "At most 64 entries are allowed",
+    });
+  }
+  for (const key of Object.keys(entries)) {
+    if (!computeEnvironmentNameSchema.safeParse(key).success) {
+      context.addIssue({
+        code: "custom",
+        path: [key],
+        message: `Environment name ${JSON.stringify(key)} must match ^[A-Z][A-Z0-9_]{0,127}$`,
+      });
+      continue;
+    }
+    if (!check(key)) {
+      context.addIssue({
+        code: "custom",
+        path: [key],
+        message: `${reservedMessage}: ${JSON.stringify(key)}`,
+      });
+    }
+  }
+}
+
+const isAllowedContainerEnvironmentName = (name: string) =>
+  name !== "PORT" && !name.startsWith("OPENCLOUD_") && !name.startsWith("SUPABASE_");
+
 const secretReferenceSchema = computeEnvironmentNameSchema.refine(
   name => !name.startsWith("OPENCLOUD_") && !name.startsWith("SUPABASE_"), "Secret reference is reserved",
 );
-const containerCommonFields = {
+const containerCommonBaseFields = {
   name: containerNameSchema,
-  image: computeImageReferenceSchema,
   registryConnection: computeIdSchema.optional(),
   command: computeCommandSchema.optional(),
   args: computeCommandSchema.optional(),
-  env: z.record(containerEnvironmentNameSchema, computeEnvironmentValuesSchema.valueType).refine(
-    entries => Object.keys(entries).length <= 64, "At most 64 environment entries",
-  ).default({}),
-  secrets: z.record(containerEnvironmentNameSchema, secretReferenceSchema).refine(
-    entries => Object.keys(entries).length <= 64, "At most 64 secret references",
-  ).default({}),
+  env: z.record(z.string(), computeEnvironmentValuesSchema.valueType).superRefine((entries, context) => {
+    validateRecordKeys(entries, context, "Environment name is reserved by OpenCloud (PORT, OPENCLOUD_*, SUPABASE_*)", isAllowedContainerEnvironmentName);
+  }).default({}),
+  secrets: z.record(z.string(), secretReferenceSchema).superRefine((entries, context) => {
+    validateRecordKeys(entries, context, "Secret environment name is reserved by OpenCloud (PORT, OPENCLOUD_*, SUPABASE_*)", isAllowedContainerEnvironmentName);
+  }).default({}),
   resources: containerResourcesSchema.prefault({}),
   startupTimeoutSeconds: z.number().int().min(1).max(300).default(120),
   permissions: z.object({
@@ -148,6 +177,67 @@ const containerCommonFields = {
     metrics: uniqueNames(customMetricNameSchema, 20).default([]),
   }).strict().prefault({}),
   egress: z.enum(["internet-http", "none"]).default("internet-http"),
+};
+const containerCommonFields = {
+  ...containerCommonBaseFields,
+  image: computeImageReferenceSchema,
+};
+export const containerBuildArgNameSchema = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/, "Build arg name must be a valid identifier");
+const containerBuildRelativePathSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine(
+    value =>
+      !value.startsWith("/") &&
+      !value.includes("\\") &&
+      !value.includes("\u0000") &&
+      !value.split("/").some(segment => segment === "" || segment === "." || segment === ".."),
+    "Path must be a clean relative path inside the app source",
+  );
+export const containerBuildContextPathSchema = z.union([
+  z.literal("."),
+  containerBuildRelativePathSchema,
+]);
+export function resolvedContainerBuildContext(
+  spec: { readonly dockerfile: string; readonly context?: string | undefined },
+): string {
+  if (spec.context !== undefined) return spec.context;
+  const slash = spec.dockerfile.lastIndexOf("/");
+  return slash === -1 ? "." : spec.dockerfile.slice(0, slash);
+}
+export function relativeDockerfilePathInContext(
+  spec: { readonly dockerfile: string; readonly context?: string | undefined },
+): string {
+  const ctx = resolvedContainerBuildContext(spec);
+  return ctx === "." ? spec.dockerfile : spec.dockerfile.slice(ctx.length + 1);
+}
+export const containerBuildSpecSchema = z.object({
+  dockerfile: containerBuildRelativePathSchema,
+  context: containerBuildContextPathSchema.optional(),
+  args: z.record(containerBuildArgNameSchema, z.string().max(4_096)).refine(
+    entries => Object.keys(entries).length <= 64, "At most 64 build args",
+  ).optional(),
+  timeoutSeconds: z.number().int().min(60).max(1_800).optional(),
+}).strict().superRefine((spec, context) => {
+  const ctxDir = resolvedContainerBuildContext(spec);
+  if (spec.dockerfile === ".opencloud" || spec.dockerfile.startsWith(".opencloud/")) {
+    context.addIssue({ code: "custom", path: ["dockerfile"], message: "Dockerfile cannot use the reserved .opencloud directory" });
+  }
+  if (ctxDir === ".opencloud" || ctxDir.startsWith(".opencloud/")) {
+    context.addIssue({ code: "custom", path: ["context"], message: "Build context cannot use the reserved .opencloud directory" });
+  }
+  if (ctxDir !== "." && !spec.dockerfile.startsWith(`${ctxDir}/`)) {
+    context.addIssue({ code: "custom", path: ["dockerfile"], message: `Dockerfile "${spec.dockerfile}" must live inside build context "${ctxDir}"` });
+  }
+});
+export type ContainerBuildSpec = z.infer<typeof containerBuildSpecSchema>;
+const authoredContainerCommonFields = {
+  ...containerCommonBaseFields,
+  image: computeImageReferenceSchema.optional(),
+  build: containerBuildSpecSchema.optional(),
 };
 export const containerJobPolicySchema = z.object({
   timeoutSeconds: z.number().int().min(1).max(86_400).default(900),
@@ -293,11 +383,42 @@ const steadyContainerExtraFields = {
   stopSignal: containerStopSignalSchema.optional(),
   stopGraceSeconds: containerStopGraceSecondsSchema.optional(),
 };
-export const containerDefinitionSchema = z.discriminatedUnion("kind", [
-  z.object({ ...containerCommonFields, kind: z.literal("job"), job: containerJobPolicySchema, network: containerJobNetworkSchema.optional() }).strict(),
-  z.object({ ...containerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema, ...steadyContainerExtraFields }).strict(),
-  z.object({ ...containerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema, ...steadyContainerExtraFields }).strict(),
-]).superRefine((definition, context) => {
+type ContainerDefinitionRefinable =
+  | {
+      name: string;
+      kind: "job";
+      env: Record<string, string>;
+      secrets: Record<string, string>;
+      resources: ContainerResources;
+      job: z.infer<typeof containerJobPolicySchema>;
+      network?: z.infer<typeof containerJobNetworkSchema> | undefined;
+    }
+  | {
+      name: string;
+      kind: "service";
+      env: Record<string, string>;
+      secrets: Record<string, string>;
+      resources: ContainerResources;
+      service: z.infer<typeof containerServicePolicySchema>;
+      volumes?: ContainerVolume[] | undefined;
+      network?: ContainerNetwork | undefined;
+      dependsOn?: ContainerDependency[] | undefined;
+    }
+  | {
+      name: string;
+      kind: "worker";
+      env: Record<string, string>;
+      secrets: Record<string, string>;
+      resources: ContainerResources;
+      worker: z.infer<typeof containerWorkerPolicySchema>;
+      volumes?: ContainerVolume[] | undefined;
+      network?: ContainerNetwork | undefined;
+      dependsOn?: ContainerDependency[] | undefined;
+    };
+function refineContainerDefinition(
+  definition: ContainerDefinitionRefinable,
+  context: z.RefinementCtx,
+): void {
   for (const name of Object.keys(definition.secrets)) {
     if (Object.hasOwn(definition.env, name)) context.addIssue({ code: "custom", path: ["secrets", name], message: "An environment name cannot also reference a secret" });
   }
@@ -356,11 +477,14 @@ export const containerDefinitionSchema = z.discriminatedUnion("kind", [
     }
   }
   if (new TextEncoder().encode(JSON.stringify(definition)).length > 65_536) context.addIssue({ code: "custom", message: "Normalized container configuration exceeds 64 KiB" });
-});
-export const containerDefinitionsSchema = z.array(containerDefinitionSchema).max(10).superRefine((definitions, context) => {
+}
+function refineContainerDefinitions(
+  definitions: ReadonlyArray<ContainerDefinitionRefinable>,
+  context: z.RefinementCtx,
+): void {
   const seen = new Set<string>();
   const seenVolumes = new Set<string>();
-  const byName = new Map<string, ContainerDefinition>();
+  const byName = new Map<string, ContainerDefinitionRefinable>();
   definitions.forEach((definition, index) => {
     if (seen.has(definition.name)) context.addIssue({ code: "custom", path: [index, "name"], message: "Container names must be unique" });
     seen.add(definition.name);
@@ -430,11 +554,46 @@ export const containerDefinitionsSchema = z.array(containerDefinitionSchema).max
       break;
     }
   }
+}
+export const containerDefinitionSchema = z.discriminatedUnion("kind", [
+  z.object({ ...containerCommonFields, kind: z.literal("job"), job: containerJobPolicySchema, network: containerJobNetworkSchema.optional() }).strict(),
+  z.object({ ...containerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema, ...steadyContainerExtraFields }).strict(),
+  z.object({ ...containerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema, ...steadyContainerExtraFields }).strict(),
+]).superRefine(refineContainerDefinition);
+export const containerDefinitionsSchema = z.array(containerDefinitionSchema).max(10).superRefine(refineContainerDefinitions);
+export const authoredContainerDefinitionSchema = z.discriminatedUnion("kind", [
+  z.object({ ...authoredContainerCommonFields, kind: z.literal("job"), job: containerJobPolicySchema, network: containerJobNetworkSchema.optional() }).strict(),
+  z.object({ ...authoredContainerCommonFields, kind: z.literal("service"), service: containerServicePolicySchema, ...steadyContainerExtraFields }).strict(),
+  z.object({ ...authoredContainerCommonFields, kind: z.literal("worker"), worker: containerWorkerPolicySchema, ...steadyContainerExtraFields }).strict(),
+]).superRefine((definition, context) => {
+  const hasImage = definition.image !== undefined;
+  const hasBuild = definition.build !== undefined;
+  if (hasImage && hasBuild) {
+    context.addIssue({ code: "custom", path: ["build"], message: "A container cannot declare both image and build" });
+  } else if (!hasImage && !hasBuild) {
+    context.addIssue({ code: "custom", path: ["image"], message: "A container must declare either image or build" });
+  }
+  if (hasBuild) {
+    if (definition.registryConnection !== undefined) {
+      context.addIssue({ code: "custom", path: ["registryConnection"], message: "registryConnection cannot be used with build; OpenCloud pushes built images to this app's hosted registry" });
+    }
+    if (definition.name.startsWith("oc-")) {
+      context.addIssue({ code: "custom", path: ["name"], message: "Container names starting with oc- are reserved and cannot use build" });
+    } else if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(definition.name)) {
+      context.addIssue({ code: "custom", path: ["name"], message: "Containers using build must have names without consecutive or trailing hyphens" });
+    }
+  }
+  refineContainerDefinition(definition, context);
 });
+export const authoredContainerDefinitionsSchema = z.array(authoredContainerDefinitionSchema).max(10).superRefine(refineContainerDefinitions);
 export type ContainerDefinition = z.infer<typeof containerDefinitionSchema>;
 export type ContainerJobDefinition = Extract<ContainerDefinition, { kind: "job" }>;
 export type ContainerServiceDefinition = Extract<ContainerDefinition, { kind: "service" }>;
 export type ContainerWorkerDefinition = Extract<ContainerDefinition, { kind: "worker" }>;
+export type AuthoredContainerDefinition = z.infer<typeof authoredContainerDefinitionSchema>;
+export type AuthoredContainerJobDefinition = Extract<AuthoredContainerDefinition, { kind: "job" }>;
+export type AuthoredContainerServiceDefinition = Extract<AuthoredContainerDefinition, { kind: "service" }>;
+export type AuthoredContainerWorkerDefinition = Extract<AuthoredContainerDefinition, { kind: "worker" }>;
 
 export const computeErrorOriginSchema = z.enum(["app", "policy", "platform", "unknown"]);
 export const computeErrorPhaseSchema = z.enum(["validation", "admission", "image", "preparation", "startup", "running", "ingress", "collecting", "completion", "stopping", "metering", "billing"]);

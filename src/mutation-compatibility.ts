@@ -33,6 +33,8 @@ export interface ReleaseContracts {
   deployPreconditions: boolean;
   /** Validation builds a frontend that declares frontend.build. */
   platformBuilds: boolean;
+  /** Validation builds containers that declare containers[].build. */
+  containerSourceBuilds: boolean;
   /**
    * Validation honours expectedRevision: a request joins that revision's run
    * and answers DRAFT_VALIDATION_IN_PROGRESS while it lasts. Without it
@@ -54,6 +56,7 @@ export function releaseContracts(
         releaseSource: contracts.releaseSource === 1,
         deployPreconditions: contracts.deployPreconditions === 1,
         platformBuilds: contracts.platformBuilds === 1,
+        containerSourceBuilds: contracts.containerSourceBuilds === 1,
         pinnedDraftValidation: contracts.pinnedDraftValidation === 1,
       }))
       .catch((error: unknown) => {

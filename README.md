@@ -12,12 +12,12 @@ offline source bundle, but cannot connect to or deploy through OpenCloud.
 
 ## Install a pinned release
 
-OpenCloud application skills pin an exact CLI release. To install `v3.25.0` in
+OpenCloud application skills pin an exact CLI release. To install `v3.26.0` in
 an isolated task directory:
 
 ```bash
-OPENCLOUD_CLI_VERSION="v3.25.0"
-OPENCLOUD_CLI_PACKAGE="opencloud-cli-3.25.0.tgz"
+OPENCLOUD_CLI_VERSION="v3.26.0"
+OPENCLOUD_CLI_PACKAGE="opencloud-cli-3.26.0.tgz"
 OPENCLOUD_CLI_DIR="$(mktemp -d)"
 
 curl -fsSLo "$OPENCLOUD_CLI_DIR/$OPENCLOUD_CLI_PACKAGE" \
@@ -521,9 +521,10 @@ integrations:
       types: [contact.created]
 ```
 
-Consumer slots need runtime SDK 2.2.0 or later; the 2.3.0 default qualifies. A
+Consumer slots need runtime SDK 2.2.0 or later; the 2.9.0 default qualifies. A
 provider contract that declares `sync`, `webhook`, or `events` must pin SDK
-2.6.0. Local validation checks both shapes before development or deployment.
+2.6.0 or later (the 2.9.0 default qualifies). Local validation checks both
+shapes before development or deployment.
 Integration sharing is evaluated for a person, so `integration custom-list`
 uses the signed-in account or app-owner session rather than a workspace app
 credential.
@@ -630,14 +631,15 @@ provide no cancel or redrive action.
 ## Containers
 
 Container compute requires an installation with compute enabled and a configured
-payer. Declare jobs, services, and workers in `opencloud.yaml`; commands cannot
-override their image, resources, or permissions. A manifest that declares
-containers and pins no SDK gets SDK 2.9.0, whose Functions can call the
-containers; other unpinned manifests keep 2.3.0, which every supported
-OpenCloud installs. Explicit SDK pins remain unchanged; a manifest with
-containers and a pin older than 2.9.0 gets a `CONTAINERS_NEED_SDK_2_9` warning
-from `validate` and before uploading, which names the fix. Where the
-installation's public `/v1/installation` says it doesn't run containers,
+payer. Declare jobs, services, and workers in `opencloud.yaml` using either a
+pre-built `image:` or a source-built `build:` (`dockerfile`, optional `context`,
+`target`, `args`, `timeoutSeconds`, `noCache`); commands cannot override their
+image, resources, or permissions. `opencloud init` and unpinned manifests
+default to SDK 2.9.0, whose Functions can call the containers. Explicit SDK
+pins remain unchanged; a manifest with containers and a pin older than 2.9.0
+gets a `CONTAINERS_NEED_SDK_2_9` warning from `validate` and before uploading,
+which names the fix. Where the installation's public `/v1/installation` says it
+doesn't run containers (or hosted container image builds for `build:`),
 `deploy` and `app dev start` or `sync` fail with `COMPUTE_NOT_OFFERED` before
 uploading anything.
 
@@ -941,9 +943,11 @@ download never replaces existing output. Reuse each action's retry key if its
 response is lost; export/publish/enable support `--no-follow` and operation polling.
 
 Use `app import inspect MANIFEST_URL` followed by `app import stage INTENT_ID
---idempotency-key KEY` for a shared example. Use `app import from-url ZIP_URL
---sha256 DIGEST --bytes SIZE --idempotency-key KEY` for a directly hosted HTTPS
-package. Keep private packages and signed URLs private. `app export get`,
+--idempotency-key KEY` for a shared example. Use `app import from-export
+--source-app APP_ID --export EXPORT_ID --idempotency-key KEY` to clone or move
+a completed export directly within the same installation. Use `app import
+from-url ZIP_URL --sha256 DIGEST --bytes SIZE --idempotency-key KEY` for a
+directly hosted HTTPS package. Keep private packages and signed URLs private. `app export get`,
 `app export discard`, `app import discard`, and `app portability get` inspect
 or clean up temporary packages and execution holds. Export links and uninstalled
 reviews expire after 24 hours; installed drafts retain data until publication

@@ -83,7 +83,7 @@ containers:
     expect(bundle.manifest.runtime.sdk.version).toBe("2.9.0");
     expect(bundle.files).toEqual(["opencloud.json"]);
   });
-  it("gives a manifest that pins no SDK 3.20's default, or 2.9.0 when it declares containers, and keeps a pin", async () => {
+  it("gives a manifest that pins no SDK the 2.9.0 default and keeps an explicit pin", async () => {
     const plain = await temporaryDirectory();
     await mkdir(path.join(plain, "frontend"));
     await writeFile(path.join(plain, "frontend", "index.html"), "hello");
@@ -108,11 +108,10 @@ ${pin}containers:
       readinessProbe: { path: /ready }
 `;
     await writeFile(path.join(containers, "opencloud.yaml"), containerManifest());
-    // Built together, each still gets its own default.
     const [plainBundle, containerBundle] = await Promise.all([
       buildBundle(plain), buildBundle(containers, { platformFrontend: true }),
     ]);
-    expect(plainBundle.manifest.runtime.sdk.version).toBe("2.3.0");
+    expect(plainBundle.manifest.runtime.sdk.version).toBe("2.9.0");
     expect(containerBundle.manifest.runtime.sdk.version).toBe("2.9.0");
     await writeFile(path.join(containers, "opencloud.yaml"), containerManifest("runtime:\n  sdk:\n    version: 2.8.0\n"));
     const pinnedOlder = await buildBundle(containers, { platformFrontend: true });
@@ -357,10 +356,10 @@ functions:
 
     const first = await buildBundle(root);
     expect(first.manifest.migrations[0]?.sha256).toMatch(/^[a-f0-9]{64}$/);
-    // CLI 3.20's default, which every supported OpenCloud installs.
+    // CLI 3.26's OpenCloud 3.0 default.
     expect(first.manifest.runtime).toEqual({
       sdk: {
-        version: "2.3.0",
+        version: "2.9.0",
       },
     });
     expect(first.files).toEqual([
@@ -688,7 +687,7 @@ ${callingUserEvents}`;
 
     const bundle = await buildBundle(root);
     const archived = await readArchivedManifest(root, bundle.archive);
-    expect(bundle.manifest.runtime.sdk.version).toBe("2.3.0");
+    expect(bundle.manifest.runtime.sdk.version).toBe("2.9.0");
     expect(bundle.manifest.integrations).toEqual({
       crm: {
         provider: "custom",

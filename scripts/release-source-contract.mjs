@@ -630,7 +630,44 @@ try {
   assert.equal(JSON.parse(unsupported.stderr.trim().split("\n").at(-1)).error.code, "PLATFORM_BUILD_UNSUPPORTED");
   assert.equal(state.drafts.size, drafts);
 
-  process.stdout.write("Release source HTTP contract passed: full-source upload and its source-only files, stale-release precondition and --force, canonical fallback, older APIs, base recording, pull and --merged, platform-built frontends, and 3.20's validation for a server without pinned validation.\n");
+  // 17. Containers built from source (`containers[].build`) validate locally,
+  //     refuse installations without imageBuilds or APIs without containerSourceBuilds,
+  //     and deploy via source mode accepting the server's validated artifact digest.
+  const sourceContainerApp = path.join(temporary, "source-container-app");
+  await writeTree(sourceContainerApp, {
+    "opencloud.yaml": `schemaVersion: 3\nappId: ${appId}\nfrontend:\n  container: web\ncontainers:\n  - name: web\n    kind: service\n    build:\n      dockerfile: containers/web/Dockerfile\n    service:\n      startupProbe: { path: /ready }\n      readinessProbe: { path: /ready }\n`,
+    "containers/web/Dockerfile": "FROM scratch\n",
+    "containers/web/server.js": "console.log('ready');\n",
+  });
+  const localContainer = JSON.parse((await runCli(["validate", sourceContainerApp])).stdout);
+  assert.ok(localContainer.warnings.some((warning) => warning.code === "CONTAINER_BUILT_BY_PLATFORM"));
+  assert.deepEqual(localContainer.containers, [
+    { name: "web", kind: "service", build: { dockerfile: "containers/web/Dockerfile" } },
+  ]);
+  const draftsBeforeSourceContainers = state.drafts.size;
+  state.installation = { schemaVersion: 1, capabilities: { compute: { jobs: true, services: true, workers: true, containerFrontend: true, imageBuilds: false } } };
+  state.contracts = { cliMutationJournal: 1, releaseSource: 1, deployPreconditions: 1, platformBuilds: 1, containerSourceBuilds: 1, pinnedDraftValidation: 1 };
+  const refusedNoImageBuilds = JSON.parse((await runCli(["deploy", sourceContainerApp], { status: 1 })).stderr.trim().split("\n").at(-1)).error;
+  assert.equal(refusedNoImageBuilds.code, "COMPUTE_NOT_OFFERED");
+  assert.match(refusedNoImageBuilds.message, /hosted container image builds/);
+  state.installation = { schemaVersion: 1, capabilities: { compute: { jobs: true, services: true, workers: true, containerFrontend: true, imageBuilds: true } } };
+  state.contracts = { cliMutationJournal: 1, releaseSource: 1, deployPreconditions: 1, platformBuilds: 1, pinnedDraftValidation: 1 };
+  const refusedNoContract = JSON.parse((await runCli(["deploy", sourceContainerApp], { status: 1 })).stderr.trim().split("\n").at(-1)).error;
+  assert.equal(refusedNoContract.code, "CONTAINER_SOURCE_BUILD_UNSUPPORTED");
+  assert.equal(state.drafts.size, draftsBeforeSourceContainers);
+  state.contracts = { cliMutationJournal: 1, releaseSource: 1, deployPreconditions: 1, platformBuilds: 1, containerSourceBuilds: 1, pinnedDraftValidation: 1 };
+  const serverContainerBuilt = "9".repeat(64);
+  state.validationDigests = [serverContainerBuilt];
+  const containerDeploy = await runCli(["deploy", sourceContainerApp]);
+  assert.deepEqual([...lastDraft().files.keys()].sort(), [
+    "containers/web/Dockerfile", "containers/web/server.js", "opencloud.yaml",
+  ]);
+  assert.doesNotMatch(containerDeploy.stderr, /canonical opencloud\.json/);
+  assert.match(containerDeploy.stderr, /\(not part of the app unless its container build uses them\): containers\/web\/Dockerfile, containers\/web\/server\.js\./);
+  assert.equal(state.deployments.get(state.activeDeploymentId).artifactSha256, serverContainerBuilt);
+  state.installation = null;
+
+  process.stdout.write("Release source HTTP contract passed: full-source upload and its source-only files, stale-release precondition and --force, canonical fallback, older APIs, base recording, pull and --merged, platform-built frontends, container source builds, and 3.20's validation for a server without pinned validation.\n");
 } finally {
   server.close();
   await rm(temporary, { recursive: true, force: true });

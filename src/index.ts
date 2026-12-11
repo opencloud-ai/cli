@@ -190,7 +190,7 @@ import { hintOf, withHint } from "./cli-contract-error.js";
 import { brandCliError, brandText, commandName } from "./brand.js";
 import { asksForVersion } from "./version-request.js";
 
-const CLI_VERSION = "3.25.0";
+const CLI_VERSION = "3.26.0";
 setCliVersion(CLI_VERSION);
 
 const program = new Command()
@@ -1368,12 +1368,13 @@ async function removeDevStateIfMatching(
 }
 
 /**
- * A manifest with frontend.build is built by OpenCloud during validation, so
- * a local bundle leaves that frontend out and the server's validated
+ * A manifest with frontend.build or containers[].build is built by OpenCloud
+ * during validation, so a local bundle leaves the built frontend out and uses
+ * placeholder image digests for unbuilt containers; the server's validated
  * artifact, not the local digest, identifies the release.
  */
 function localBundle(sourceRoot: string) {
-  return buildBundle(sourceRoot, { platformFrontend: true }).catch(
+  return buildBundle(sourceRoot, { platformFrontend: true, allowUnbuiltContainers: true }).catch(
     (error: unknown) => {
       if (isZodError(error)) {
         // One line per problem in the author's manifest, not Zod's issue tree.
@@ -1402,6 +1403,24 @@ function authorManifestName(sourceRoot: string): string {
 
 function platformBuilt(bundle: Awaited<ReturnType<typeof buildBundle>>): boolean {
   return "directory" in bundle.manifest.frontend && bundle.manifest.frontend.build !== undefined;
+}
+
+function containerSourceBuilt(bundle: Awaited<ReturnType<typeof buildBundle>>): boolean {
+  return (
+    bundle.authoredManifest.schemaVersion === 3 &&
+    (bundle.authoredManifest.containers ?? []).some((container) => container.build !== undefined)
+  );
+}
+
+function containerBuildTimeoutsSeconds(bundle: Awaited<ReturnType<typeof buildBundle>>): number[] {
+  if (bundle.authoredManifest.schemaVersion !== 3) return [];
+  return (bundle.authoredManifest.containers ?? []).flatMap((container) =>
+    container.build ? [container.build.timeoutSeconds ?? 900] : [],
+  );
+}
+
+function serverBuilt(bundle: Awaited<ReturnType<typeof buildBundle>>): boolean {
+  return platformBuilt(bundle) || containerSourceBuilt(bundle);
 }
 
 
@@ -1460,6 +1479,7 @@ const COMPUTE_CAPABILITY_NAMES: Readonly<Record<string, string>> = {
   rollingDeploys: "rolling container deployments",
   volumeBackups: "container volume backups",
   scalingRules: "declarative container scaling rules",
+  imageBuilds: "hosted container image builds",
 };
 
 /**
@@ -1489,6 +1509,9 @@ async function assertContainersOffered(control: OpenCloudClient, bundle: Awaited
     },
     compute,
   );
+  if (containerSourceBuilt(bundle) && !compute.imageBuilds && !unsupported.includes("imageBuilds")) {
+    unsupported.push("imageBuilds");
+  }
   if (!unsupported.length) return;
   const missing = unsupported.map((name) => COMPUTE_CAPABILITY_NAMES[name] ?? name);
   throw callerFailure(new CliContractError("COMPUTE_NOT_OFFERED", Object.values(compute).some(Boolean)
@@ -1511,10 +1534,17 @@ async function planDraftUpload(
   });
   const contracts = await releaseContracts(control);
   const built = platformBuilt(bundle);
+  const containerBuilt = containerSourceBuilt(bundle);
   if (built && !(contracts.platformBuilds && contracts.releaseSource)) {
     throw new CliContractError(
       "PLATFORM_BUILD_UNSUPPORTED",
       "This OpenCloud API cannot build frontends. Build the frontend locally and remove frontend.build from the manifest.",
+    );
+  }
+  if (containerBuilt && !(contracts.containerSourceBuilds && contracts.releaseSource)) {
+    throw new CliContractError(
+      "CONTAINER_SOURCE_BUILD_UNSUPPORTED",
+      "This OpenCloud API cannot build containers from source during validation. Build and pin the container images first with `opencloud images build`, then replace `build:` with `image:` in the manifest.",
     );
   }
   if (!contracts.releaseSource) return bundleOnly();
@@ -1536,10 +1566,14 @@ async function planDraftUpload(
   }
   printSkippedSource(tree.skipped);
   const size = [...files.values()].reduce((total, file) => total + file.content.length, 0);
-  if (size > SOURCE_TREE_MAX_BYTES && built) {
+  if (size > SOURCE_TREE_MAX_BYTES && (built || containerBuilt)) {
     throw new CliContractError(
       "SOURCE_TOO_LARGE",
-      `The working tree is ${size} bytes, over the ${SOURCE_TREE_MAX_BYTES}-byte draft limit OpenCloud needs to build the frontend`,
+      built && containerBuilt
+        ? `The working tree is ${size} bytes, over the ${SOURCE_TREE_MAX_BYTES}-byte draft limit OpenCloud needs to build the frontend and containers`
+        : built
+          ? `The working tree is ${size} bytes, over the ${SOURCE_TREE_MAX_BYTES}-byte draft limit OpenCloud needs to build the frontend`
+          : `The working tree is ${size} bytes, over the ${SOURCE_TREE_MAX_BYTES}-byte draft limit OpenCloud needs to build containers from source; use \`opencloud images build\` for larger build contexts.`,
     );
   }
   if (size > SOURCE_TREE_MAX_BYTES) {
@@ -1834,7 +1868,7 @@ async function synchronizeValidatedDraft(
   }
   printBundleFiles(bundle.files);
   printBundleWarnings([...bundle.warnings, ...cliBundleWarnings(bundle)]);
-  const note = sourceOnlyNote(upload.sourceOnlyFiles, platformBuilt(bundle));
+  const note = sourceOnlyNote(upload.sourceOnlyFiles, platformBuilt(bundle), containerSourceBuilt(bundle));
   if (note) process.stderr.write(`${note}\n`);
   if (
     run.checkpoint?.artifactSha256 &&
@@ -2022,7 +2056,13 @@ async function synchronizeValidatedDraft(
   const result = await validateDraftWithProgress(control, {
     appId: bundle.manifest.appId, draftId: draft.id, revision, journal: run,
     pinned: (await releaseContracts(control)).pinnedDraftValidation,
-    manifest: { containerCount: bundle.manifest.schemaVersion === 3 ? bundle.manifest.containers?.length ?? 0 : 0, frontendBuild: platformBuilt(bundle) },
+    manifest: {
+      containerCount: bundle.manifest.schemaVersion === 3 ? bundle.manifest.containers?.length ?? 0 : 0,
+      frontendBuild: platformBuilt(bundle),
+      ...(containerSourceBuilt(bundle)
+        ? { containerBuildTimeoutsSeconds: containerBuildTimeoutsSeconds(bundle) }
+        : {}),
+    },
   });
   if (validationProgress) {
     const receipt = run.checkpoint?.validation;
@@ -2049,8 +2089,8 @@ async function synchronizeValidatedDraft(
   return result;
   };
   let validation = await applyAndValidate(upload.files);
-  if (platformBuilt(bundle)) {
-    // The server built the frontend, so its artifact is the release identity.
+  if (serverBuilt(bundle)) {
+    // The server built the frontend and/or containers, so its artifact is the release identity.
     await run.checkpointStage({
       stage: "validated",
       artifactSha256: bundle.sha256,
@@ -3145,6 +3185,17 @@ appImport.command("from-url").argument("<url>")
       body: { url, sha256: options.sha256, bytes: Number(options.bytes) },
     }, { idempotencyKey: key, timeoutMs: packageTimeoutMs }));
   });
+appImport.command("from-export")
+  .requiredOption("--source-app <app-id>", "source app UUID whose export is being copied")
+  .requiredOption("--export <export-id>", "temporary export UUID on the source app")
+  .requiredOption("--idempotency-key <key>", "stable retry key for this package")
+  .description("Stage a new import directly from a completed export on an app you own in the same installation")
+  .action(async (options) => {
+    const key = idempotencyKey(options);
+    output(await (await managementClient()).call("importAppFromExport", {
+      body: { sourceAppId: String(options.sourceApp), exportId: String(options.export) },
+    }, { idempotencyKey: key, timeoutMs: packageTimeoutMs }));
+  });
 appImport.command("inspect").argument("<manifest-url>")
   .description("Review and pin a shared example's manifest without creating an app")
   .action(async (url) => output(await (await managementClient()).call("inspectAppInstall", { body: { url } })));
@@ -3570,7 +3621,7 @@ dev
           validation: unknown;
         };
         if (
-          !platformBuilt(bundle) &&
+          !serverBuilt(bundle) &&
           retained?.sessionId &&
           retained.draftId &&
           retained.artifactSha256 === bundle.sha256
@@ -4629,7 +4680,7 @@ dev
           result.deployment.appId !== state.appId ||
           result.deployment.artifactSha256 !==
             (state.serverArtifactSha256 ??
-              (platformBuilt(bundle)
+              (serverBuilt(bundle)
                 ? result.deployment.artifactSha256
                 : bundle.sha256))
         ) {
@@ -6108,8 +6159,12 @@ program
       cron: bundle.manifest.cron.filter((item) => item.enabled).length,
       // Named, so authors can see their containers and routes were read.
       containers:
-        bundle.manifest.schemaVersion === 3
-          ? (bundle.manifest.containers ?? []).map(({ name, kind, image }) => ({ name, kind, image }))
+        bundle.authoredManifest.schemaVersion === 3
+          ? (bundle.authoredManifest.containers ?? []).map((container) =>
+              container.build
+                ? { name: container.name, kind: container.kind, build: container.build }
+                : { name: container.name, kind: container.kind, image: container.image },
+            )
           : [],
       routes: bundle.manifest.schemaVersion === 3 ? (bundle.manifest.routes ?? []) : [],
       secrets: bundle.manifest.secrets,

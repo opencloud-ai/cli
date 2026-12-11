@@ -17,6 +17,7 @@ import {
   resolveAppIdentityActivationResponseSchema,
   completeAgentOnboardingRequestSchema,
   createAppAccessTokenRequestSchema,
+  createAppRequestBodySchema,
   createAppRequestSchema,
   createCredentialRequestSchema,
   createPendingAppRequestSchema,
@@ -24,6 +25,8 @@ import {
   operationStateSchema,
   operatorCreateAppRequestSchema,
   requestAppAccessTokenApprovalSchema,
+  requestedWorkspaceId,
+  sameRequestedWorkspace,
   startAgentOnboardingRequestSchema,
   upsertAlertRuleRequestSchema,
 } from "./api-core.js";
@@ -50,6 +53,7 @@ export {
   resolveAppIdentityActivationResponseSchema,
   completeAgentOnboardingRequestSchema,
   createAppAccessTokenRequestSchema,
+  createAppRequestBodySchema,
   createAppRequestSchema,
   createCredentialRequestSchema,
   createPendingAppRequestSchema,
@@ -57,6 +61,8 @@ export {
   operationStateSchema,
   operatorCreateAppRequestSchema,
   requestAppAccessTokenApprovalSchema,
+  requestedWorkspaceId,
+  sameRequestedWorkspace,
   startAgentOnboardingRequestSchema,
   upsertAlertRuleRequestSchema,
 } from "./api-core.js";
@@ -150,6 +156,13 @@ export interface AgentOnboardingResponse {
   completionToken?: string;
 }
 
+export interface AppSharingSummary {
+  useMode: "private" | "people" | "organisation" | "public";
+  usePeopleCount: number;
+  adminMode: "private" | "people" | "organisation";
+  adminPeopleCount: number;
+}
+
 export interface AppRecord {
   id: string;
   identityStatus: "pending" | "assigned";
@@ -162,6 +175,7 @@ export interface AppRecord {
   dashboardUrl?: string;
   sharingUrl?: string;
   visibility: AppVisibility;
+  sharingSummary?: AppSharingSummary;
   aiCredentialSource: AppAiCredentialSource;
   state: AppState;
   backupSchedule?: "none" | "daily" | "weekly";
@@ -320,6 +334,8 @@ export interface DeploymentRecord {
   error: Record<string, unknown> | null;
   createdAt: string;
   activatedAt: string | null;
+  /** Timestamp when older container images for this release were released by retention; null while rollback-eligible. */
+  imagesReleasedAt?: string | null;
   /**
    * The exact draft file tree this release was validated from. Null when the
    * release was uploaded without a draft or predates release source; absent

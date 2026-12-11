@@ -14,8 +14,8 @@ export * from "@opencloud/bundler";
 
 /**
  * The vendored bundler's buildBundle, with the CLI choosing the SDK version a
- * manifest that pins none gets: CLI 3.20's default, or 2.9.0 when it declares
- * containers (see ./sdk-version.ts). A pinned version is never changed.
+ * manifest that pins none gets (SDK 2.9.0; see ./sdk-version.ts). A pinned
+ * version is never changed.
  */
 export async function buildBundle(directory: string, options: BundleOptions = {}): Promise<BuiltBundle> {
   const version = (await declaresContainers(path.resolve(directory))) ? CONTAINER_SDK_VERSION : DEFAULT_SDK_VERSION;

@@ -10,7 +10,11 @@ export const organisationRoleSchema = z.enum(["admin", "member"]);
 export const workspaceRoleSchema = organisationRoleSchema;
 export const appSharePermissionSchema = z.enum(["edit", "view"]);
 export const directoryNameSchema = z.string().trim().min(1).max(120);
-export const workspacePlanSchema = z.enum(["free", "core", "scale", "enterprise"]);
+/**
+ * OpenCloud 3.0 uses free/pro/enterprise; retain legacy core/scale values in
+ * the CLI reader so older 2.x installations keep working during rollout.
+ */
+export const workspacePlanSchema = z.enum(["free", "pro", "core", "scale", "enterprise"]);
 export type WorkspacePlan = z.infer<typeof workspacePlanSchema>;
 /** Maximum active Free workspaces an account may administer at once. */
 export const MAX_FREE_WORKSPACES_PER_USER = 3;
@@ -255,7 +259,7 @@ export const workspaceMemberViewSchema = workspaceMembershipSchema.extend({
   isPrimary: z.boolean(),
 });
 /**
- * Scale-and-Enterprise features this workspace has now: its current plan
+ * Enterprise features this workspace has now: its current plan
  * includes them, or the installation sells no plans. A downgrade removes them
  * at once; what they already set up (members who joined by email domain,
  * published workspace addresses) stays.
@@ -265,8 +269,14 @@ export const workspacePlanFeaturesSchema = z.object({
   verifiedDomainAutoJoin: z.boolean(),
   /** New workspace addresses (`<workspace>.<base>` and `<app>.<workspace>.<base>`) can be claimed and activated. */
   workspaceSubdomain: z.boolean(),
-  /** 90-day workspace activity log and CSV export. */
+  /** Workspace activity log availability under the current plan or feature flags. */
   auditLog: z.boolean().optional(),
+  /** Configured workspace activity log retention window in days. */
+  auditLogRetentionDays: z.number().int().positive().optional(),
+  /** Whether workspace activity log CSV export is enabled. */
+  auditLogCsvExport: z.boolean().optional(),
+  /** Plans that include the workspace activity log. */
+  auditLogPlans: z.array(workspacePlanSchema).optional(),
   /** Workspace security policies (no public apps, delete protection, admin-only publish, email-link-only sign-in). */
   securityPolicies: z.boolean().optional(),
   /** Workspace alert webhooks (app errors and repairs, spending, AI credit). */

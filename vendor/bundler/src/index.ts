@@ -14,11 +14,15 @@ import {
 import os from "node:os";
 import path from "node:path";
 import {
-  parseManifest,
+  parseAuthoredManifest,
+  resolveAuthoredManifest,
+  resolvedContainerBuildContext,
   validateMigrationIdConvention,
+  type AuthoredOpenCloudManifest,
   type OpenCloudManifest,
 } from "@opencloud/contracts";
 import { OPEN_CLOUD_SDK_VERSION } from "@opencloud/js";
+export { OPEN_CLOUD_SDK_VERSION };
 import * as tar from "tar";
 import YAML from "yaml";
 
@@ -53,6 +57,7 @@ interface AuthorManifest {
 
 export interface BuiltBundle {
   manifest: OpenCloudManifest;
+  authoredManifest: AuthoredOpenCloudManifest;
   archive: Buffer;
   sha256: string;
   files: string[];
@@ -73,7 +78,8 @@ export interface BundleWarning {
     | "UNDECLARED_MIGRATION_FILE"
     | "UNDECLARED_FUNCTION_ENTRYPOINT"
     | "FRONTEND_SDK_NOT_REFERENCED"
-    | "FRONTEND_BUILT_BY_PLATFORM";
+    | "FRONTEND_BUILT_BY_PLATFORM"
+    | "CONTAINER_BUILT_BY_PLATFORM";
   path: string;
   message: string;
 }
@@ -86,6 +92,22 @@ export interface BundleOptions {
    * builds it during validation, so a local bundle checks only the rest.
    */
   platformFrontend?: boolean;
+  /**
+   * Resolved digest-pinned image references keyed by container name for
+   * containers declared with `build:` in the authored manifest.
+   */
+  containerImages?: Readonly<Record<string, string>>;
+  /**
+   * For a manifest with `containers[].build`, check Dockerfile and build
+   * context presence without requiring already-built image digests (used by
+   * local validation and portability inspection).
+   */
+  allowUnbuiltContainers?: boolean;
+  /**
+   * When set, reject manifests whose `appId` differs before resolving container
+   * builds so app-ID mismatches report cleanly even when images were not built.
+   */
+  expectedAppId?: string;
 }
 
 interface BundleSelection {
@@ -167,7 +189,56 @@ export async function buildBundle(
     }
     migration.sha256 = await sha256File(migrationFile);
   }
-  const manifest = parseManifest(raw);
+  const authoredManifest = parseAuthoredManifest(raw);
+  if (
+    options.expectedAppId &&
+    authoredManifest.appId !== options.expectedAppId
+  ) {
+    throw new Error("Manifest appId does not match the draft app");
+  }
+  const unbuiltContainerWarnings: BundleWarning[] = [];
+  const resolvedContainerImages: Record<string, string> = {
+    ...(options.containerImages ?? {}),
+  };
+  if (authoredManifest.schemaVersion === 3 && authoredManifest.containers?.length) {
+    for (const container of authoredManifest.containers) {
+      if (!container.build) continue;
+      const contextDir = resolvedContainerBuildContext(container.build);
+      if (contextDir !== ".") {
+        const label = `Container ${container.name} build context ${contextDir}`;
+        const absoluteContext = resolveBundlePath(root, contextDir, label);
+        assertNotLocalMetadataPath(root, absoluteContext, label);
+        await assertNoSymlinkComponents(root, absoluteContext, label);
+        await assertDirectory(absoluteContext, label);
+      }
+      const dockerfileLabel = `Container ${container.name} Dockerfile ${container.build.dockerfile}`;
+      const absoluteDockerfile = resolveBundlePath(
+        root,
+        container.build.dockerfile,
+        dockerfileLabel,
+      );
+      assertNotLocalMetadataPath(root, absoluteDockerfile, dockerfileLabel);
+      assertNotAuthorManifestInput(root, absoluteDockerfile, dockerfileLabel);
+      await assertNoSymlinkComponents(root, absoluteDockerfile, dockerfileLabel);
+      await assertFile(absoluteDockerfile, dockerfileLabel);
+      if (
+        options.allowUnbuiltContainers &&
+        !Object.hasOwn(resolvedContainerImages, container.name)
+      ) {
+        resolvedContainerImages[container.name] =
+          `cr.opencloud.invalid/unbuilt/${container.name}@sha256:${"0".repeat(64)}`;
+        unbuiltContainerWarnings.push({
+          code: "CONTAINER_BUILT_BY_PLATFORM",
+          path: container.build.dockerfile,
+          message: `OpenCloud builds container "${container.name}" from ${container.build.dockerfile} during validation; this local bundle uses a placeholder digest.`,
+        });
+      }
+    }
+  }
+  const manifest = resolveAuthoredManifest(
+    authoredManifest,
+    resolvedContainerImages,
+  );
   const staticFrontend = "directory" in manifest.frontend ? manifest.frontend : null;
   const platformFrontend =
     options.platformFrontend === true && staticFrontend?.build !== undefined;
@@ -198,6 +269,7 @@ export async function buildBundle(
           },
         ]
       : await findFrontendSdkWarnings(manifest, selection)),
+    ...unbuiltContainerWarnings,
     ...functionWarnings,
   ].sort((left, right) => comparePaths(left.path, right.path));
   const sourceFiles = [sourceManifest, ...selection.files.keys()].sort(
@@ -249,6 +321,7 @@ export async function buildBundle(
     const archive = await readFile(archiveFile);
     return {
       manifest,
+      authoredManifest,
       archive,
       sha256: createHash("sha256").update(archive).digest("hex"),
       files,

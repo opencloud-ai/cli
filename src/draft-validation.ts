@@ -78,7 +78,11 @@ type ValidationInput = {
   revision: number;
   version?: string;
   idempotencyKey?: string;
-  manifest?: { containerCount: number; frontendBuild: boolean };
+  manifest?: {
+    containerCount: number;
+    frontendBuild: boolean;
+    containerBuildTimeoutsSeconds?: readonly number[];
+  };
   /** OpenCloud advertises contracts.pinnedDraftValidation; see releaseContracts. */
   pinned: boolean;
   journal: ValidationJournal;

@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { parseManifest } from "./manifest.js";
+import { parseAuthoredManifest, parseManifest, resolveAuthoredManifest } from "./manifest.js";
 import { appRoutesSchema, compileAppRoutes, matchAppRoute, parseAppRouteRequest } from "./app-routes.js";
 import {
   classifyComputeError, isExpectedComputeError, computeErrorCatalog, computeErrorSchema, computeJobSubmitRequestSchema,
   computePriceDefinitionSchema, containerDefinitionSchema, normalizeComputeResources,
   unsupportedComputeCapabilities, containerRuntimeServiceRequestSchema, containerRuntimeServiceResponseSchema,
   containerServiceRequestBodyBytes, computeExecutionSchema, computeRefusalPage,
+  resolvedContainerBuildContext, relativeDockerfilePathInContext,
 } from "./containers.js";
 import { installationCapabilitiesSchema } from "./installation.js";
 import { resolvePlatformFeatureFlag } from "./feature-flags.js";
@@ -51,8 +52,15 @@ describe("container manifest contracts", () => {
     expect(containerDefinitionSchema.safeParse({ ...job, env: { HUGE: "x".repeat(65_536) } }).success).toBe(false);
     expect(containerDefinitionSchema.safeParse({ ...job, command: ["a\0b"] }).success).toBe(false);
   });
-  it("protects platform environment names and declared secret references", () => {
-    for (const name of ["PORT", "OPENCLOUD_TOKEN", "SUPABASE_KEY"]) expect(containerDefinitionSchema.safeParse({ ...job, env: { [name]: "value" } }).success).toBe(false);
+  it("protects platform environment names and declared secret references with explicit key errors", () => {
+    for (const name of ["PORT", "OPENCLOUD_TOKEN", "SUPABASE_KEY"]) {
+      const parsed = containerDefinitionSchema.safeParse({ ...job, env: { [name]: "value" } });
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        expect(parsed.error.issues[0]?.message).toContain(JSON.stringify(name));
+        expect(parsed.error.issues[0]?.message).toContain("reserved");
+      }
+    }
     expect(containerDefinitionSchema.safeParse({ ...job, secrets: { TOKEN: "third-party-key" } }).success).toBe(false);
     expect(containerDefinitionSchema.safeParse({ ...job, env: { TOKEN: "x" }, secrets: { TOKEN: "KEY" } }).success).toBe(false);
     expect(() => parseManifest({ ...base, containers: [{ ...job, secrets: { TOKEN: "KEY" } }] })).toThrow();
@@ -482,5 +490,91 @@ describe("the page a site visitor gets for a compute refusal", () => {
     expect(paused).not.toMatch(/<script|<form|<a |OpenCloud|Sprout|containers get|service web/i);
     expect(computeRefusalPage({ statusCode: 503, code: "COMPUTE_STARTING_PENDING", details: { retryable: true } }, "id-2")).toContain("Please try again in a moment.");
     expect(computeRefusalPage({ statusCode: 429, code: "COMPUTE_CONCURRENCY_EXCEEDED" }, "id-3")).toContain("<h1>This site is busy right now</h1><p>Please try again in a moment.</p>");
+  });
+});
+
+describe("authored container source builds", () => {
+  const buildService = {
+    name: "web",
+    kind: "service" as const,
+    build: {
+      dockerfile: "containers/web/Dockerfile",
+      args: { APP_ENV: "production" },
+      timeoutSeconds: 1200,
+    },
+    service: { startupProbe: { path: "/ready" }, readinessProbe: { path: "/ready" } },
+  };
+  const pinnedDigest = `cr.example.test/apps/${appId}/web@sha256:${"a".repeat(64)}`;
+
+  it("parses build declarations in authored manifests while keeping parseManifest strict", () => {
+    const authored = parseAuthoredManifest({ ...base, frontend: { container: "web" }, containers: [buildService] });
+    expect(authored.schemaVersion).toBe(3);
+    if (authored.schemaVersion !== 3) return;
+    expect(authored.containers?.[0]?.build).toEqual({
+      dockerfile: "containers/web/Dockerfile",
+      args: { APP_ENV: "production" },
+      timeoutSeconds: 1200,
+    });
+    expect(resolvedContainerBuildContext(authored.containers![0]!.build!)).toBe("containers/web");
+    expect(relativeDockerfilePathInContext(authored.containers![0]!.build!)).toBe("Dockerfile");
+    expect(resolvedContainerBuildContext({ dockerfile: "Dockerfile" })).toBe(".");
+    expect(relativeDockerfilePathInContext({ dockerfile: "containers/web/Dockerfile", context: "." })).toBe("containers/web/Dockerfile");
+
+    // Stored/resolved parseManifest must continue rejecting `build`.
+    expect(() => parseManifest({ ...base, frontend: { container: "web" }, containers: [buildService] })).toThrow();
+
+    // Resolving replaces `build` with `image` and strips `build`.
+    const resolved = resolveAuthoredManifest(authored, { web: pinnedDigest });
+    expect(resolved.schemaVersion).toBe(3);
+    if (resolved.schemaVersion !== 3) return;
+    expect(resolved.containers?.[0]).toMatchObject({ name: "web", image: pinnedDigest });
+    expect(resolved.containers?.[0]).not.toHaveProperty("build");
+    expect(() => resolveAuthoredManifest(authored, {})).toThrow(/requires a built image digest/);
+  });
+
+  it("enforces mutual exclusion, context containment, reserved paths, and OCI-safe names", () => {
+    // Both image and build
+    expect(() => parseAuthoredManifest({ ...base, containers: [{ ...buildService, image }] })).toThrow(/cannot declare both/i);
+    // Neither image nor build
+    expect(() => parseAuthoredManifest({ ...base, containers: [{ name: "web", kind: "job", job: {} }] })).toThrow(/either image or build/i);
+    // registryConnection with build
+    expect(() => parseAuthoredManifest({ ...base, containers: [{ ...buildService, registryConnection: appId }] })).toThrow(/registryConnection cannot be used with build/i);
+    // Dockerfile outside context
+    expect(() => parseAuthoredManifest({
+      ...base,
+      containers: [{ ...buildService, build: { dockerfile: "containers/web/Dockerfile", context: "containers/api" } }],
+    })).toThrow(/must live inside build context/i);
+    // Dockerfile equal to context
+    expect(() => parseAuthoredManifest({
+      ...base,
+      containers: [{ ...buildService, build: { dockerfile: "containers/web", context: "containers/web" } }],
+    })).toThrow(/must live inside build context/i);
+    // Reserved .opencloud path
+    expect(() => parseAuthoredManifest({
+      ...base,
+      containers: [{ ...buildService, build: { dockerfile: ".opencloud/Dockerfile" } }],
+    })).toThrow(/\.opencloud/);
+    // Reserved oc- container name or double/trailing hyphens with build
+    expect(() => parseAuthoredManifest({
+      ...base,
+      containers: [{ ...buildService, name: "oc-web" }],
+    })).toThrow(/oc-/);
+    expect(() => parseAuthoredManifest({
+      ...base,
+      containers: [{ ...buildService, name: "web--1" }],
+    })).toThrow(/consecutive or trailing hyphens/);
+    expect(() => parseAuthoredManifest({
+      ...base,
+      containers: [{ ...buildService, name: "web-" }],
+    })).toThrow(/consecutive or trailing hyphens/);
+    // Invalid timeoutSeconds
+    expect(() => parseAuthoredManifest({
+      ...base,
+      containers: [{ ...buildService, build: { dockerfile: "containers/web/Dockerfile", timeoutSeconds: 30 } }],
+    })).toThrow();
+    expect(() => parseAuthoredManifest({
+      ...base,
+      containers: [{ ...buildService, build: { dockerfile: "containers/web/Dockerfile", timeoutSeconds: 1801 } }],
+    })).toThrow();
   });
 });

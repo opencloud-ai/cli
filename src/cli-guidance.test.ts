@@ -210,10 +210,44 @@ describe("validate", spawning, () => {
     expect(summary.routes).toEqual([
       { id: "render", path: "/render", container: "renderer", access: "inherit", methods: ["POST"] },
     ]);
-    // init pins SDK 2.3.0; containers added to it are told which SDK they need.
-    expect(summary.warnings).toContainEqual({
+    // init pins SDK 2.9.0, so containers added to it need no SDK upgrade warning.
+    expect(summary.warnings).toEqual([]);
+
+    // A manifest that pins an older SDK still gets the upgrade warning.
+    const manifestPath = path.join(directory, "opencloud.yaml");
+    await writeFile(manifestPath, (await readFile(manifestPath, "utf8")).replace("version: 2.9.0", "version: 2.3.0"));
+    const older = await run(["validate", directory], context);
+    expect(older.status, older.stderr).toBe(0);
+    expect(JSON.parse(older.stdout).warnings).toContainEqual({
       code: "CONTAINERS_NEED_SDK_2_9", path: "opencloud.yaml",
       message: "opencloud.yaml declares containers but pins runtime SDK 2.3.0; Functions can call containers only from SDK 2.9.0. Set runtime.sdk.version: 2.9.0 in opencloud.yaml.",
+    });
+
+    // Containers using source `build:` report their authored build block and platform-build warning.
+    const buildContext = await workspace("validate-source-build");
+    const sourceBuiltDir = await app(buildContext, [
+      "containers:",
+      "  - name: renderer",
+      "    kind: service",
+      "    build:",
+      "      dockerfile: containers/renderer/Dockerfile",
+      "    service:",
+      "      startupProbe: { path: /ready }",
+      "      readinessProbe: { path: /ready }",
+      "",
+    ].join("\n"));
+    await mkdir(path.join(sourceBuiltDir, "containers", "renderer"), { recursive: true });
+    await writeFile(path.join(sourceBuiltDir, "containers", "renderer", "Dockerfile"), "FROM scratch\n");
+    const builtValidated = await run(["validate", sourceBuiltDir], buildContext);
+    expect(builtValidated.status, builtValidated.stderr).toBe(0);
+    const builtSummary = JSON.parse(builtValidated.stdout) as Record<string, unknown>;
+    expect(builtSummary.containers).toEqual([
+      { name: "renderer", kind: "service", build: { dockerfile: "containers/renderer/Dockerfile" } },
+    ]);
+    expect(builtSummary.warnings).toContainEqual({
+      code: "CONTAINER_BUILT_BY_PLATFORM",
+      path: "containers/renderer/Dockerfile",
+      message: "OpenCloud builds container \"renderer\" from containers/renderer/Dockerfile during validation; this local bundle uses a placeholder digest.",
     });
   });
 

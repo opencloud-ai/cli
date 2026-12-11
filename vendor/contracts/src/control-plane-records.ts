@@ -11,6 +11,13 @@ const uuid = z.uuid();
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const jsonObject = z.record(z.string(), z.unknown());
 
+export const appSharingSummarySchema = z.object({
+  useMode: z.enum(["private", "people", "organisation", "public"]),
+  usePeopleCount: z.number().int().nonnegative(),
+  adminMode: z.enum(["private", "people", "organisation"]),
+  adminPeopleCount: z.number().int().nonnegative(),
+});
+
 /** Shared records without either application or administration registries. */
 export const controlPlaneAppSchema = z
   .object({
@@ -24,6 +31,7 @@ export const controlPlaneAppSchema = z
     dashboardUrl: z.url().optional(),
     sharingUrl: z.url().optional(),
     visibility: appVisibilitySchema,
+    sharingSummary: appSharingSummarySchema.optional(),
     aiCredentialSource: appAiCredentialSourceSchema.default("owner"),
     state: appStateSchema,
     backupSchedule: z.enum(["none", "daily", "weekly"]).optional(),

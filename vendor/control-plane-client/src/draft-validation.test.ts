@@ -84,5 +84,11 @@ describe("explicit draft validation waiting", () => {
     expect(draftValidationWaitTimeoutMs({ containerCount: 10, frontendBuild: true })).toBe(3_600_000);
     expect(draftValidationWaitTimeoutMs()).toBe(3_600_000);
     expect(() => draftValidationWaitTimeoutMs({ containerCount: 11, frontendBuild: false })).toThrow(RangeError);
+    // Container source builds add each build timeout plus 2 min slack.
+    expect(draftValidationWaitTimeoutMs({ containerCount: 1, frontendBuild: false, containerBuildTimeoutsSeconds: [900] })).toBe(1_380_000);
+    expect(draftValidationWaitTimeoutMs({ containerCount: 2, frontendBuild: true, containerBuildTimeoutsSeconds: [1_800, 1_800] })).toBe(5_040_000);
+    expect(() => draftValidationWaitTimeoutMs({ containerCount: 1, frontendBuild: false, containerBuildTimeoutsSeconds: [900, 900] })).toThrow(RangeError);
+    expect(() => draftValidationWaitTimeoutMs({ containerCount: 1, frontendBuild: false, containerBuildTimeoutsSeconds: [30] })).toThrow(RangeError);
+    expect(() => draftValidationWaitTimeoutMs({ containerCount: 1, frontendBuild: false, containerBuildTimeoutsSeconds: [1_801] })).toThrow(RangeError);
   });
 });

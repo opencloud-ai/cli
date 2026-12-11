@@ -123,6 +123,10 @@ export const mutationDispositionRegistry = {
     boundary: "account_bootstrap", recovery: "bootstrap_explicit_server_replay",
     reason: "The required key and pinned checksum replay the same account import.",
   },
+  "opencloud app import from-export": {
+    boundary: "account_bootstrap", recovery: "bootstrap_explicit_server_replay",
+    reason: "The required key and source export coordinate replay the same account import.",
+  },
   "opencloud app import stage": {
     boundary: "account_bootstrap", recovery: "bootstrap_explicit_server_replay",
     reason: "The required key replays the package pinned by the inspected install intent.",
@@ -483,6 +487,11 @@ export const nonJournalMutationInventory = {
     sourceFile: "src/index.ts", operation: "control:importAppFromUrl",
     commanderLeaves: ["opencloud app import from-url"], entryPoints: ["app import from-url"],
     recovery: "explicit_server_replay", reason: "A required key and pinned checksum recover the same private receipt.",
+  },
+  "app.import.from_export": {
+    sourceFile: "src/index.ts", operation: "control:importAppFromExport",
+    commanderLeaves: ["opencloud app import from-export"], entryPoints: ["app import from-export"],
+    recovery: "explicit_server_replay", reason: "A required key and source export coordinate recover the same private receipt.",
   },
   "app.import.stage": {
     sourceFile: "src/index.ts", operation: "control:stageAppInstall",
