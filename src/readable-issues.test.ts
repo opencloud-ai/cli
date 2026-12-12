@@ -24,8 +24,13 @@ function problems(manifest: Record<string, unknown>) {
 
 describe("readable manifest problems", () => {
   it("names the allowed values of an enum, a literal union and a discriminator", () => {
-    expect(problems({ containers: [{ name: "r", kind: "service", image, resources: { cpu: 3 }, service: probes }] }))
-      .toEqual([{ path: "containers[0].resources.cpu", message: "must be one of 1, 2, 4, 8" }]);
+    expect(problems({ containers: [{ name: "r", kind: "service", image, resources: { scratchGiB: 3 }, service: probes }] }))
+      .toEqual([{ path: "containers[0].resources.scratchGiB", message: "must be one of 0.25, 1, 2, 5, 10, 20" }]);
+    // Sizes come in steps of 0.25 (platform capacity R6).
+    expect(problems({ containers: [{ name: "r", kind: "service", image, resources: { cpu: 0.3 }, service: probes }] }))
+      .toEqual([{ path: "containers[0].resources.cpu", message: "must be a multiple of 0.25" }]);
+    expect(() => parseManifest({ ...base, containers: [{ name: "r", kind: "service", image, resources: { cpu: 0.75, memoryGiB: 1.25 }, service: probes }] }))
+      .not.toThrow();
     expect(problems({ containers: [{ name: "w", kind: "worker", image, egress: "all", worker: {} }] }))
       .toEqual([{ path: "containers[0].egress", message: 'must be one of "internet-http", "none"' }]);
     expect(problems({ containers: [{ name: "r", kind: "serivce", image }] }))

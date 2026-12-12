@@ -14,21 +14,37 @@ export const computeKindSchema = z.enum(["job", "service", "worker"]);
 export const COMPUTE_INGRESS_PROTOCOL = 1 as const;
 export const computeIngressProtocolSchema = z.number().int().min(1).max(1_000);
 export const computeEnvironmentSchema = z.enum(["production", "development"]);
+/**
+ * Container sizes come in quarter steps (capacity PRD R6): 0.25–8 vCPU and
+ * 256 MiB–32 GiB of memory, each in steps of a quarter; scratch is one of the
+ * listed sizes. Quarters are exact binary fractions, so the arithmetic on them
+ * stays exact.
+ */
+export const COMPUTE_SCRATCH_MIB_SIZES = [256, 1024, 2048, 5120, 10240, 20480] as const;
 export const computeResourceAllocationSchema = z
   .object({
-    vcpu: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(8)]),
-    memoryMib: z.union([
-      z.literal(1024),
-      z.literal(2048),
-      z.literal(4096),
-      z.literal(8192),
-      z.literal(16384),
-      z.literal(32768),
-    ]),
-    scratchMib: z.union([z.literal(1024), z.literal(2048), z.literal(5120), z.literal(10240), z.literal(20480)]),
+    vcpu: z.number().min(0.25).max(8).multipleOf(0.25),
+    memoryMib: z.number().int().min(256).max(32768).multipleOf(256),
+    scratchMib: z.union(COMPUTE_SCRATCH_MIB_SIZES.map((size) => z.literal(size))),
   })
   .strict();
 export type ComputeResourceAllocation = z.infer<typeof computeResourceAllocationSchema>;
+
+const WHOLE_VCPU = new Set([1, 2, 4, 8]);
+const WHOLE_MEMORY_MIB = new Set([1024, 2048, 4096, 8192, 16384, 32768]);
+const WHOLE_SCRATCH_MIB = new Set([1024, 2048, 5120, 10240, 20480]);
+/**
+ * True for the sizes every worker has always accepted (1/2/4/8 vCPU, 1–32 GiB
+ * in doublings, 1/2/5/10/20 GiB scratch). Any other size goes only to hosts
+ * that advertise `capabilities.fractionalSizes` (capacity PRD R6 rollout).
+ */
+export function isWholeComputeAllocation(allocation: ComputeResourceAllocation): boolean {
+  return (
+    WHOLE_VCPU.has(allocation.vcpu) &&
+    WHOLE_MEMORY_MIB.has(allocation.memoryMib) &&
+    WHOLE_SCRATCH_MIB.has(allocation.scratchMib)
+  );
+}
 
 export const computeEnvironmentBindingSchema = z.discriminatedUnion("environment", [
   z.object({ environment: z.literal("production"), developmentSessionId: z.null() }).strict(),
@@ -647,6 +663,13 @@ export const computePreparationErrorCodeSchema = z.enum([
 export type ComputePreparationErrorCode = z.infer<typeof computePreparationErrorCodeSchema>;
 export const computePreparationErrorReasonSchema = z.enum(["volume_missing"]);
 export type ComputePreparationErrorReason = z.infer<typeof computePreparationErrorReasonSchema>;
+/** Whose limit an out-of-memory kill came from, when it was the platform's
+ * fault: "pool" when the compute host's shared memory ceiling ran out while the
+ * container was within its own limit, "host" when the host itself ran out and
+ * its own out-of-memory killer chose the container. Absent for the container's
+ * own limit. */
+export const computeOomCauseSchema = z.enum(["pool", "host"]);
+export type ComputeOomCause = z.infer<typeof computeOomCauseSchema>;
 export const computeInspectionSchema = z
   .object({
     protocolVersion: computeProtocolVersionSchema,
@@ -661,6 +684,8 @@ export const computeInspectionSchema = z
       .regex(/^SIG[A-Z0-9]{1,20}$/)
       .nullable(),
     oomKilled: z.boolean(),
+    /** Only with `oomKilled`; absent means the container's own limit. */
+    oomCause: computeOomCauseSchema.optional(),
     scratchExhausted: z.boolean(),
     stopConfirmed: z.boolean(),
     terminationReason: computeTerminationReasonSchema.nullable().default(null),
@@ -689,6 +714,9 @@ export const computeInspectionSchema = z
         path: ["preparationErrorCode"],
         message: "Preparation errors require terminal confirmed no-start failure evidence",
       });
+    }
+    if (inspection.oomCause !== undefined && !inspection.oomKilled) {
+      context.addIssue({ code: "custom", path: ["oomCause"], message: "An out-of-memory cause requires oomKilled" });
     }
     if (inspection.preparationErrorReason !== undefined && inspection.preparationErrorCode === null) {
       context.addIssue({
@@ -1210,6 +1238,30 @@ export const computeNetworkUsagePageSchema = z
   .strict();
 export type ComputeNetworkUsageObservation = z.infer<typeof computeNetworkUsageObservationSchema>;
 export type ComputeNetworkUsagePage = z.infer<typeof computeNetworkUsagePageSchema>;
+export const computeWorkerPoolSchema = z
+  .object({
+    physical: z.object({ cpu: z.number().int().min(1).max(65_536), memoryGiB: z.number().int().min(1).max(1_048_576) }).strict(),
+    overcommit: z
+      .object({
+        cpuRatio: z.number().finite().min(1).max(4),
+        memoryRatio: z.number().finite().min(1).max(2),
+        memoryGuardPercent: z.number().int().min(50).max(95),
+      })
+      .strict(),
+    /** The compute host's cgroup: working set (usage minus inactive file cache) and ceiling; null when unreadable. */
+    memory: z
+      .object({
+        workingSetMib: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+        limitMib: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+        /** Times the pool's own ceiling forced an out-of-memory kill since the compute host started. */
+        oomEvents: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type ComputeWorkerPool = z.infer<typeof computeWorkerPoolSchema>;
+
 export const computeWorkerHelloSchema = z
   .object({
     protocolVersions: z.array(computeProtocolVersionSchema).min(1).max(1),
@@ -1235,17 +1287,25 @@ export const computeWorkerHelloSchema = z
         appNetworks: z.boolean().optional(),
         /** Advertised only when the host supports live XFS volume snapshots & restores. */
         volumeBackups: z.boolean().optional(),
+        /** Advertised by workers that run containers sized in quarter steps
+         * (capacity PRD R6); without it the host only gets whole sizes. */
+        fractionalSizes: z.boolean().optional(),
       })
       .strict(),
     capacity: z
       .object({
-        cpu: z.number().int().min(1).max(65_536),
-        memoryGiB: z.number().int().min(1).max(1_048_576),
+        /** Sold vCPU and memory, in quarter steps (older workers send whole numbers). */
+        cpu: z.number().min(1).max(65_536).multipleOf(0.25),
+        memoryGiB: z.number().min(1).max(1_048_576).multipleOf(0.25),
         scratchGiB: z.number().int().min(1).max(1_048_576),
         instances: z.number().int().min(1).max(10_000),
         volumeGiB: z.number().int().min(0).max(1_048_576).optional(),
       })
       .strict(),
+    /** What stands behind `capacity`: the physical size, the operator's
+     * overcommit and the compute pool's measured memory. `capacity` is the
+     * sold size, lowered while the pool is too full for oversold starts. */
+    pool: computeWorkerPoolSchema.optional(),
   })
   .strict();
 export type ComputeWorkerHello = z.infer<typeof computeWorkerHelloSchema>;
