@@ -11,6 +11,14 @@
 scratch), `isWholeComputeAllocation`, and the worker `hello` `fractionalSizes`
 capability with quarter-step sold capacity.
 
+`compute-protocol/src/index.ts` and `contracts/src/containers.ts` are now
+verbatim copies of the platform's merged OpenCloud 3.0 tree (PR #528 with
+`feat/capacity-density` `aa8430980`). That adds the rest of the capacity
+work: the `COMPUTE_PLATFORM_MEMORY_RECLAIMED` error code, the inspection's
+`oomCause` and the worker `hello` `pool` block. `server/src/index.test.ts`
+matches the platform: SDK 2.9.0's union is frozen, so the test lists codes
+added after it.
+
 ## CLI 3.26.0 OpenCloud 3.0 readiness (`containers[].build`, `pro` plan, `app import from-export`, SDK 2.9.0 default)
 
 `bundler/src/index.ts` (and `index.test.ts`), `contracts/src/containers.ts` (and

@@ -23,10 +23,16 @@ describe("container types", () => {
       [...(source.match(new RegExp(`export type ${name} =([^;]+);`))?.[1] ?? "").matchAll(/"([A-Za-z_]+)"/g)]
         .map((match) => match[1])
         .sort();
-    expect(union("OpenCloudContainerErrorCode")).toEqual(Object.keys(computeErrorCatalog).sort());
+    // SDK 2.9.0 is released and its declarations are frozen in artifacts/; its
+    // union ends in `(string & {})`, so newer codes still type-check. List
+    // codes added since then here and add them to the union in the next SDK.
+    const sinceSdk290 = ["COMPUTE_PLATFORM_MEMORY_RECLAIMED"];
+    expect([...union("OpenCloudContainerErrorCode"), ...sinceSdk290].sort()).toEqual(Object.keys(computeErrorCatalog).sort());
     expect(union("OpenCloudContainerWaitReason")).toEqual([...computeExecutionWaitReasonSchema.options].sort());
     expect(source).toContain("waitReason: OpenCloudContainerWaitReason | null;");
-  });
+    // The first import of @opencloud/contracts compiles the whole schema module;
+    // on cold CI runners that alone can exceed the 5 s default.
+  }, 30_000);
 });
 
 describe("container Function client", () => {

@@ -663,6 +663,13 @@ export const computePreparationErrorCodeSchema = z.enum([
 export type ComputePreparationErrorCode = z.infer<typeof computePreparationErrorCodeSchema>;
 export const computePreparationErrorReasonSchema = z.enum(["volume_missing"]);
 export type ComputePreparationErrorReason = z.infer<typeof computePreparationErrorReasonSchema>;
+/** Whose limit an out-of-memory kill came from, when it was the platform's
+ * fault: "pool" when the compute host's shared memory ceiling ran out while the
+ * container was within its own limit, "host" when the host itself ran out and
+ * its own out-of-memory killer chose the container. Absent for the container's
+ * own limit. */
+export const computeOomCauseSchema = z.enum(["pool", "host"]);
+export type ComputeOomCause = z.infer<typeof computeOomCauseSchema>;
 export const computeInspectionSchema = z
   .object({
     protocolVersion: computeProtocolVersionSchema,
@@ -677,6 +684,8 @@ export const computeInspectionSchema = z
       .regex(/^SIG[A-Z0-9]{1,20}$/)
       .nullable(),
     oomKilled: z.boolean(),
+    /** Only with `oomKilled`; absent means the container's own limit. */
+    oomCause: computeOomCauseSchema.optional(),
     scratchExhausted: z.boolean(),
     stopConfirmed: z.boolean(),
     terminationReason: computeTerminationReasonSchema.nullable().default(null),
@@ -705,6 +714,9 @@ export const computeInspectionSchema = z
         path: ["preparationErrorCode"],
         message: "Preparation errors require terminal confirmed no-start failure evidence",
       });
+    }
+    if (inspection.oomCause !== undefined && !inspection.oomKilled) {
+      context.addIssue({ code: "custom", path: ["oomCause"], message: "An out-of-memory cause requires oomKilled" });
     }
     if (inspection.preparationErrorReason !== undefined && inspection.preparationErrorCode === null) {
       context.addIssue({
@@ -1226,6 +1238,30 @@ export const computeNetworkUsagePageSchema = z
   .strict();
 export type ComputeNetworkUsageObservation = z.infer<typeof computeNetworkUsageObservationSchema>;
 export type ComputeNetworkUsagePage = z.infer<typeof computeNetworkUsagePageSchema>;
+export const computeWorkerPoolSchema = z
+  .object({
+    physical: z.object({ cpu: z.number().int().min(1).max(65_536), memoryGiB: z.number().int().min(1).max(1_048_576) }).strict(),
+    overcommit: z
+      .object({
+        cpuRatio: z.number().finite().min(1).max(4),
+        memoryRatio: z.number().finite().min(1).max(2),
+        memoryGuardPercent: z.number().int().min(50).max(95),
+      })
+      .strict(),
+    /** The compute host's cgroup: working set (usage minus inactive file cache) and ceiling; null when unreadable. */
+    memory: z
+      .object({
+        workingSetMib: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+        limitMib: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+        /** Times the pool's own ceiling forced an out-of-memory kill since the compute host started. */
+        oomEvents: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+export type ComputeWorkerPool = z.infer<typeof computeWorkerPoolSchema>;
+
 export const computeWorkerHelloSchema = z
   .object({
     protocolVersions: z.array(computeProtocolVersionSchema).min(1).max(1),
@@ -1266,6 +1302,10 @@ export const computeWorkerHelloSchema = z
         volumeGiB: z.number().int().min(0).max(1_048_576).optional(),
       })
       .strict(),
+    /** What stands behind `capacity`: the physical size, the operator's
+     * overcommit and the compute pool's measured memory. `capacity` is the
+     * sold size, lowered while the pool is too full for oversold starts. */
+    pool: computeWorkerPoolSchema.optional(),
   })
   .strict();
 export type ComputeWorkerHello = z.infer<typeof computeWorkerHelloSchema>;

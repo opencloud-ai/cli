@@ -670,6 +670,8 @@ export const computeErrorCatalog = Object.freeze({
   COMPUTE_STARTUP_TIMEOUT: error(504, "execution", "app", "startup", "none", "confirmed_usage", "The container did not become ready before its startup deadline."),
   COMPUTE_EXIT_NONZERO: error(422, "execution", "app", "running", "known_failed_attempt", "confirmed_usage", "The container process exited unsuccessfully."),
   COMPUTE_OUT_OF_MEMORY: error(422, "execution", "app", "running", "none", "confirmed_usage", "The container exceeded its memory allocation."),
+  // A service or worker copy is billed for the time it ran up to the stop (the default here); a job attempt is not billed, and its error says so (`billingDisposition: "none"`).
+  COMPUTE_PLATFORM_MEMORY_RECLAIMED: error(503, "execution", "platform", "running", "known_failed_attempt", "confirmed_usage", "Stopped by the platform to free memory; restarted. The container stayed within its own memory allocation. A stopped job attempt is not billed; a service or worker is billed only for the time it ran.", true),
   COMPUTE_SCRATCH_EXHAUSTED: error(422, "execution", "app", "running", "none", "confirmed_usage", "The container exhausted its scratch allocation."),
   COMPUTE_TIMEOUT: error(408, "execution", "app", "running", "none", "confirmed_usage", "The job reached its execution deadline."),
   COMPUTE_CANCELLED: error(409, "execution", "policy", "stopping", "none", "confirmed_usage", "The execution was cancelled."),
