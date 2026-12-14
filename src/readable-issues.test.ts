@@ -63,6 +63,23 @@ describe("readable manifest problems", () => {
       .toEqual([{ path: "routes[0]", message: "needs one of: asset; function and methods; container and methods" }]);
   });
 
+  it("reports object-level storage.s3 errors instead of boolean union mismatches", () => {
+    expect(problems({ storage: { s3: { bucket: "uploads" } } }))
+      .toEqual([{ path: "storage.s3", message: 'has unknown key "bucket"' }]);
+    expect(problems({ storage: { s3: { enabled: "yes" } } }))
+      .toEqual([{ path: "storage.s3.enabled", message: "expected boolean, received string" }]);
+    expect(problems({ storage: { s3: { buckets: ["BAD_BUCKET"], extra: true } } }))
+      .toEqual([
+        {
+          path: "storage.s3.buckets[0]",
+          message: "Logical bucket names must start with a lowercase letter and use 1-32 lowercase letters, digits, or hyphens",
+        },
+        { path: "storage.s3", message: 'has unknown key "extra"' },
+      ]);
+    expect(problems({ storage: { s3: "true" } }))
+      .toEqual([{ path: "storage.s3", message: "does not match any allowed form" }]);
+  });
+
   it("summarizes at most ten problems on one line", () => {
     const many = Array.from({ length: 12 }, (_, index) => ({ path: issuePath(["functions", index, "access"]), message: "is required" }));
     expect(issueSummary("opencloud.yaml", many.slice(0, 1))).toBe("opencloud.yaml has 1 problem: functions[0].access: is required");

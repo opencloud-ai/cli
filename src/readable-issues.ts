@@ -117,9 +117,18 @@ function describe(issue: Issue, prefix: Array<string | number>): ReadableIssue[]
         const forms = branches.map((branch) => branch.map((nested) => String(segments(nested.path)[0])).join(" and "));
         return at(`needs one of: ${forms.join("; ")}`);
       }
+      // Discard branches whose only issue is a root-level type mismatch (such
+      // as the boolean branch of `boolean | { ... }` when given an object with
+      // invalid keys or fields) whenever another branch matched the root type.
+      const wrongRootType = (branch: Issue[]): boolean =>
+        branch.length === 1 &&
+        branch[0]!.code === "invalid_type" &&
+        segments(branch[0]!.path).length === 0;
+      const matchingType = branches.filter((branch) => !wrongRootType(branch));
+      const candidates = matchingType.length ? matchingType : branches;
       // Otherwise the form that needs the fewest changes is most likely the one meant.
-      const fewest = Math.min(...branches.map((branch) => branch.length));
-      const closest = branches.filter((branch) => branch.length === fewest);
+      const fewest = Math.min(...candidates.map((branch) => branch.length));
+      const closest = candidates.filter((branch) => branch.length === fewest);
       if (closest.length === 1) return closest[0]!.flatMap((nested) => describe(nested, parts));
       return at("does not match any allowed form");
     }

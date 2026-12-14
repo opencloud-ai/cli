@@ -7,7 +7,7 @@
     "source": "recursive --help output from the release-candidate package build",
     "entrypoint": "node_modules/@opencloud/cli/dist/index.cjs",
     "rootUsage": "opencloud [options] [command]",
-    "entrypointSha256": "951ff065e38fd11795e8d7e6d95dfd7931cbea76d2b40aab9bc5e306224748d2",
+    "entrypointSha256": "91a66999648c73417543dcd8130f4c4476082dd823c29e437baae0e63b9fc638",
     "groupCount": 36,
     "leafCount": 193
   },
