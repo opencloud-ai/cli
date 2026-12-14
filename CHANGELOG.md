@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.28.0
+
+- App object storage (`storage.s3`) manifest support: `opencloud validate`,
+  `opencloud deploy`, and `opencloud app dev start|sync|promote` accept
+  schema-3 `storage.s3` declarations (`true`, `false`, or
+  `{ enabled?, buckets?, awsEnvironment? }`), validate logical bucket names,
+  reject duplicate bucket declarations and `AWS_*` env/secret collisions when
+  `awsEnvironment: true`, preserve `storage` in bundled `opencloud.json`, and
+  include `storage` in `opencloud validate` JSON output when declared. Updated
+  the vendored `@opencloud/contracts` snapshots (`object-storage.ts`,
+  `manifest.ts`, `installation.ts`, `installation-sections.ts`, and
+  `app-portability.ts`) to match platform commit `ddd416eff`, adding
+  `capabilities.objectStorage` and the `"objectStorageS3"` portable package
+  capability.
+
 ## 3.27.0
 
 - Container sizes in steps of 0.25: `opencloud validate`, `opencloud deploy` and

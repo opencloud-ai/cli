@@ -1,5 +1,17 @@
 # Public platform snapshots
 
+## CLI 3.28.0 app object storage (`storage.s3`) manifest & capability contracts
+
+`contracts/src/object-storage.ts` (and `object-storage.test.ts`),
+`contracts/src/manifest.ts`, `contracts/src/installation.ts` (and
+`installation.test.ts`), `contracts/src/installation-sections.ts` (and
+`installation-sections.test.ts`), and `contracts/src/app-portability.ts` are
+verbatim snapshots from platform `main` commit `ddd416eff` (incorporating PR
+#554 App Object Storage), re-exported from `contracts/src/index.ts`. That adds
+schema-3 `storage.s3` manifest parsing and validation, `capabilities.objectStorage`
+(`s3` and `s3VirtualHosts`), `object-storage-s3` installation-section blocks,
+and `"objectStorageS3"` / `portableS3*` app-portability contracts.
+
 ## CLI 3.27.0 container sizes in steps of 0.25
 
 `compute-protocol/src/index.ts` (and `index.test.ts`) and

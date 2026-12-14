@@ -190,7 +190,7 @@ import { hintOf, withHint } from "./cli-contract-error.js";
 import { brandCliError, brandText, commandName } from "./brand.js";
 import { asksForVersion } from "./version-request.js";
 
-const CLI_VERSION = "3.27.0";
+const CLI_VERSION = "3.28.0";
 setCliVersion(CLI_VERSION);
 
 const program = new Command()
@@ -6167,6 +6167,9 @@ program
             )
           : [],
       routes: bundle.manifest.schemaVersion === 3 ? (bundle.manifest.routes ?? []) : [],
+      ...(bundle.manifest.schemaVersion === 3 && bundle.manifest.storage !== undefined
+        ? { storage: bundle.manifest.storage }
+        : {}),
       secrets: bundle.manifest.secrets,
       files: bundle.files,
       e2eTest: bundle.e2eTest

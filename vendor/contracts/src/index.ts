@@ -28,3 +28,4 @@ export * from "./app-invitations.js";
 export * from "./organisation-capacity.js";
 export * from "./organisation-domains.js";
 export * from "./sql-conventions.js";
+export * from "./object-storage.js";
