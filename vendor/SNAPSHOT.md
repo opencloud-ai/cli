@@ -1,5 +1,14 @@
 # Public platform snapshots
 
+## CLI 3.29.0 tracked platform issue submissions and resolution notifications
+
+`contracts/src/platform-issues.ts` is a verbatim snapshot from platform branch
+`feat/cli-platform-issue-submit` commit `bf3eed68d`, re-exported from
+`contracts/src/index.ts` and `contracts/src/control-plane-browser.ts`, with
+`submitPlatformIssue`, `listPlatformIssues`, `getPlatformIssue`,
+`acknowledgePlatformIssueNotifications`, and `contracts.platformIssueSubmissions: 1`
+added to `contracts/src/control-plane.ts`.
+
 ## CLI 3.28.0 app object storage (`storage.s3`) manifest & capability contracts
 
 `contracts/src/object-storage.ts` (and `object-storage.test.ts`),

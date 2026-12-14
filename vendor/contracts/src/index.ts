@@ -29,3 +29,4 @@ export * from "./organisation-capacity.js";
 export * from "./organisation-domains.js";
 export * from "./sql-conventions.js";
 export * from "./object-storage.js";
+export * from "./platform-issues.js";

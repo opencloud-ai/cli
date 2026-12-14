@@ -12,12 +12,12 @@ offline source bundle, but cannot connect to or deploy through OpenCloud.
 
 ## Install a pinned release
 
-OpenCloud application skills pin an exact CLI release. To install `v3.28.0` in
+OpenCloud application skills pin an exact CLI release. To install `v3.29.0` in
 an isolated task directory:
 
 ```bash
-OPENCLOUD_CLI_VERSION="v3.28.0"
-OPENCLOUD_CLI_PACKAGE="opencloud-cli-3.28.0.tgz"
+OPENCLOUD_CLI_VERSION="v3.29.0"
+OPENCLOUD_CLI_PACKAGE="opencloud-cli-3.29.0.tgz"
 OPENCLOUD_CLI_DIR="$(mktemp -d)"
 
 curl -fsSLo "$OPENCLOUD_CLI_DIR/$OPENCLOUD_CLI_PACKAGE" \
@@ -907,6 +907,31 @@ one-time notice. To turn reports off, or check the setting:
 `DO_NOT_TRACK` value other than `0` turns them off and takes precedence.
 `OPENCLOUD_TELEMETRY=log` prints each report to standard error instead of
 sending it, so you can see exactly what would be sent.
+
+## Submit and track platform issues
+
+You can submit a platform issue directly from the CLI, receive a unique
+positive integer issue number, poll its status, and be notified when it is
+resolved:
+
+```bash
+"$OPENCLOUD_CLI" issue submit --title "Deploy timed out on build" --details "Steps to reproduce..." --request-id "cli-..."
+"$OPENCLOUD_CLI" issue list --status open
+"$OPENCLOUD_CLI" issue get 42
+"$OPENCLOUD_CLI" issue get 42 --follow --interval 15 --timeout 1800
+"$OPENCLOUD_CLI" issue list --unseen
+"$OPENCLOUD_CLI" issue ack 42
+"$OPENCLOUD_CLI" issue ack --all
+```
+
+Issues are strictly isolated to the submitting user (and app/sandbox scope for
+app-scoped credentials). Reporters never see internal issues, other users'
+issues, or internal triage notes. When you have locally tracked open issues,
+subsequent interactive CLI commands check at most once per minute for newly
+resolved issues and print a one-line notice to standard error without changing
+standard output or exit codes. Set `OPENCLOUD_ISSUE_NOTIFICATIONS=0` to disable
+passive terminal notices, or `OPENCLOUD_ISSUE_NOTIFICATIONS=1` to force them on
+non-TTY streams.
 
 ## Export and import complete apps
 

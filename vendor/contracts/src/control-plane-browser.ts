@@ -10,3 +10,4 @@ export * from "./app-audiences.js";
 export * from "./app-invitations.js";
 export * from "./capacity-units.js";
 export * from "./billing.js";
+export * from "./platform-issues.js";

@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.29.0
+
+- Tracked platform issue submission, status polling, and resolution notifications:
+  - Added `opencloud issue submit` (`--title`, `--details`, `--details-file`,
+    `--error`, `--app`, `--request-id`, `--operation-id`, `--command`,
+    `--idempotency-key`, `--follow`, `--interval`, `--timeout`) to submit a
+    platform issue, receive a unique positive integer `issueNumber`, and
+    optionally wait until resolution.
+  - Added `opencloud issue list` (`--status`, `--unseen`, `--limit`,
+    `--cursor`, `--ack`), `opencloud issue get <issue-number>` (`--follow`,
+    `--interval`, `--timeout`, `--ack`), and
+    `opencloud issue ack [issue-numbers...] [--all]` to inspect strictly
+    reporter-isolated issues and acknowledge terminal status updates.
+  - Added local tracking in `tracked-issues.json` (mode `0600`, issue numbers
+    only) plus a throttled, best-effort terminal notice on standard error when a
+    tracked issue reaches `resolved` or `wont_fix` (controlled by
+    `OPENCLOUD_ISSUE_NOTIFICATIONS=0|1`, never alters stdout or exit code, and
+    makes zero requests when no issues are tracked).
+  - Updated vendored `@opencloud/contracts` (`platform-issues.ts`,
+    `control-plane.ts`, `control-plane-browser.ts`, `index.ts`) with the
+    `/v1/platform-issues` operations and `/version` `contracts.platformIssueSubmissions`.
+
 ## 3.28.0
 
 - App object storage (`storage.s3`) manifest support: `opencloud validate`,

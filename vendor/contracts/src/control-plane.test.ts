@@ -1978,5 +1978,125 @@ describe("controlPlaneOperations", () => {
       }),
     ).toThrow();
   });
+
+  it("types reporter-scoped platform issue submission, listing, inspection, and notification ack", () => {
+    const issue = {
+      issueNumber: 42,
+      status: "resolved" as const,
+      title: "Deploy failed with unexpected 502",
+      details: "Reproduced twice on branch preview.",
+      appId: "11111111-1111-4111-8111-111111111111",
+      requestId: "cli-req-123",
+      operationId: null,
+      createdAt: "2026-12-14T10:00:00.000Z",
+      statusChangedAt: "2026-12-14T11:00:00.000Z",
+      resolvedAt: "2026-12-14T11:00:00.000Z",
+      notificationPending: true,
+    };
+
+    expect(controlPlaneOperations.submitPlatformIssue).toMatchObject({
+      method: "POST",
+      path: "/v1/platform-issues",
+      auth: "bearer",
+      idempotency: "optional",
+    });
+    expect(
+      controlPlaneOperations.submitPlatformIssue.input.parse({
+        body: {
+          title: issue.title,
+          details: issue.details,
+          appId: issue.appId,
+          requestId: issue.requestId,
+          client: {
+            name: "opencloud-cli",
+            version: "3.29.0",
+            platform: "linux",
+            arch: "x64",
+            runtime: "node 22.0.0",
+          },
+        },
+      }),
+    ).toMatchObject({ body: { title: issue.title } });
+    expect(
+      controlPlaneOperations.submitPlatformIssue.output.parse(issue),
+    ).toEqual(issue);
+
+    expect(controlPlaneOperations.listPlatformIssues).toMatchObject({
+      method: "GET",
+      path: "/v1/platform-issues",
+      auth: "bearer",
+      idempotency: "none",
+    });
+    expect(
+      controlPlaneOperations.listPlatformIssues.input.parse({
+        query: { status: "open", unseen: "true", limit: 20 },
+      }),
+    ).toEqual({ query: { status: "open", unseen: "true", limit: 20 } });
+    expect(
+      controlPlaneOperations.listPlatformIssues.output.parse({
+        issues: [issue],
+        nextCursor: null,
+        pendingNotificationCount: 1,
+      }),
+    ).toEqual({
+      issues: [issue],
+      nextCursor: null,
+      pendingNotificationCount: 1,
+    });
+
+    expect(controlPlaneOperations.getPlatformIssue).toMatchObject({
+      method: "GET",
+      path: "/v1/platform-issues/{issueNumber}",
+      auth: "bearer",
+      idempotency: "none",
+    });
+    expect(
+      controlPlaneOperations.getPlatformIssue.input.parse({ issueNumber: "42" }),
+    ).toEqual({ issueNumber: "42" });
+    expect(
+      controlPlaneOperations.getPlatformIssue.input.safeParse({
+        issueNumber: "0",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      controlPlaneOperations.acknowledgePlatformIssueNotifications,
+    ).toMatchObject({
+      method: "POST",
+      path: "/v1/platform-issues/notifications/ack",
+      auth: "bearer",
+      idempotency: "intrinsic",
+    });
+    expect(
+      controlPlaneOperations.acknowledgePlatformIssueNotifications.input.parse({
+        body: {
+          acknowledgements: [
+            {
+              issueNumber: 42,
+              status: "resolved",
+              statusChangedAt: issue.statusChangedAt,
+            },
+          ],
+        },
+      }),
+    ).toMatchObject({
+      body: { acknowledgements: [{ issueNumber: 42, status: "resolved" }] },
+    });
+    expect(
+      controlPlaneOperations.acknowledgePlatformIssueNotifications.output.parse({
+        acknowledged: 1,
+      }),
+    ).toEqual({ acknowledged: 1 });
+
+    expect(
+      controlPlaneOperations.getPlatformVersion.output.parse({
+        version: "1.2.3",
+        commit: "abc123",
+        builtAt: "2026-12-14T00:00:00Z",
+        releaseId: "platform-v1.2.3",
+        contracts: { platformIssueSubmissions: 1 },
+      }),
+    ).toMatchObject({ contracts: { platformIssueSubmissions: 1 } });
+  });
 });
 });

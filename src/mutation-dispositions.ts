@@ -646,6 +646,34 @@ export const nonJournalMutationInventory = {
     recovery: "intrinsic_revocation_retry",
     reason: "Revoking a workspace registry token by ID converges on immediate revocation.",
   },
+  "platform_issue.submit": {
+    sourceFile: "src/index.ts",
+    operation: "control:submitPlatformIssue",
+    commanderLeaves: ["opencloud issue submit"],
+    entryPoints: ["issue submit"],
+    recovery: "explicit_server_replay",
+    reason: "An optional caller-supplied Idempotency-Key and request digest replay one tracked platform issue submission without creating duplicates.",
+  },
+  "platform_issue.ack": {
+    sourceFile: "src/index.ts",
+    sourceFunction: "ackPlatformIssueNotifications",
+    operation: "control:acknowledgePlatformIssueNotifications",
+    commanderLeaves: [
+      "opencloud issue ack",
+      "opencloud issue get",
+      "opencloud issue list",
+      "opencloud issue submit",
+    ],
+    entryPoints: [
+      "issue ack",
+      "issue get",
+      "issue list",
+      "issue submit",
+      "passive notification check",
+    ],
+    recovery: "intrinsic_reconcile",
+    reason: "Acknowledging observed terminal issue status notifications is idempotent and race-safe against status reopens.",
+  },
 } as const satisfies Record<string, NonJournalMutationRecord>;
 
 export type MutationCommandId = keyof typeof mutationDispositionRegistry;

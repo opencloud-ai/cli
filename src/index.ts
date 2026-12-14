@@ -26,7 +26,9 @@ import {
   installAppPackageRequestSchema,
   installationViewSchema,
   portabilityLimits,
+  type AckPlatformIssueNotificationsRequest,
   type AgentOnboardingResponse,
+  type UserPlatformIssue,
 } from "@opencloud/contracts";
 import { isExpectedComputeError, unsupportedComputeCapabilities } from "@opencloud/contracts/containers";
 import { ApiError, OpenCloudClient } from "./api-client.js";
@@ -56,6 +58,7 @@ import { CredentialStore } from "./credential-store.js";
 import { DEFAULT_SDK_VERSION } from "./sdk-version.js";
 import {
   lastUsedApiUrl,
+  runtimeDescription,
   setCliVersion,
   usedApiCredential,
 } from "./cli-http.js";
@@ -188,9 +191,24 @@ import { isZodError, issueSummary, readableIssues } from "./readable-issues.js";
 import { commandLine, journalHint, notConnectedMessage, shellArgument } from "./guidance.js";
 import { hintOf, withHint } from "./cli-contract-error.js";
 import { brandCliError, brandText, commandName } from "./brand.js";
+import {
+  ISSUE_NOTIFICATION_TIMEOUT_MS,
+  TRACKED_ISSUES_FILE,
+  USER_PLATFORM_ISSUE_LIST_STATUSES,
+  buildAckPayload,
+  checkAndNotifyResolvedIssues,
+  createRefreshingAccountTokenProvider,
+  followPlatformIssue,
+  isTerminalIssueStatus,
+  mapPlatformIssueError,
+  parseIssueNumberArg,
+  parseOptionalIssueIdempotencyKey,
+  recordTrackedIssue,
+  removeTrackedIssues,
+} from "./platform-issues.js";
 import { asksForVersion } from "./version-request.js";
 
-const CLI_VERSION = "3.28.0";
+const CLI_VERSION = "3.29.0";
 setCliVersion(CLI_VERSION);
 
 const program = new Command()
@@ -267,6 +285,48 @@ program.hook("preAction", (_program, actionCommand) => {
       return typeof value === "string" ? [[argument.name(), value] as const] : [];
     }),
   );
+});
+
+const PASSIVE_ISSUE_CHECK_SKIP_ROOTS = new Set([
+  "issue",
+  "login",
+  "logout",
+  "auth",
+  "telemetry",
+]);
+
+program.hook("postAction", async () => {
+  try {
+    const rootCommand = runningCommand.route[0];
+    if (!rootCommand || PASSIVE_ISSUE_CHECK_SKIP_ROOTS.has(rootCommand)) return;
+    const apiUrl = lastUsedApiUrl();
+    if (!apiUrl) return;
+    const token = usedApiCredential(apiUrl);
+    if (!token) return;
+    let notificationClient: OpenCloudClient | null = null;
+    const getClient = () =>
+      (notificationClient ??= new OpenCloudClient({ apiUrl, token }));
+    await checkAndNotifyResolvedIssues({
+      settingsFile: trackedIssuesFile(),
+      apiUrl,
+      listUnseen: async () => {
+        const page = await getClient().call(
+          "listPlatformIssues",
+          { query: { status: "all", unseen: "true", limit: 20 } },
+          { timeoutMs: ISSUE_NOTIFICATION_TIMEOUT_MS },
+        );
+        return page.issues;
+      },
+      acknowledge: (items) =>
+        ackPlatformIssueNotifications(
+          getClient(),
+          items,
+          ISSUE_NOTIFICATION_TIMEOUT_MS,
+        ),
+    });
+  } catch {
+    // Passive resolution notices never disturb the completed CLI command.
+  }
 });
 
 /**
@@ -380,6 +440,60 @@ function targetApiUrl(cwd?: string): string {
 
 function workspaceSettingsFile(): string {
   return path.join(credentialStore.configDirectory, WORKSPACE_PREFERENCES_FILE);
+}
+
+function trackedIssuesFile(): string {
+  return path.join(credentialStore.configDirectory, TRACKED_ISSUES_FILE);
+}
+
+async function ackPlatformIssueNotifications(
+  control: OpenCloudClient,
+  acknowledgements: AckPlatformIssueNotificationsRequest["acknowledgements"],
+  timeoutMs?: number,
+) {
+  try {
+    return await control.call(
+      "acknowledgePlatformIssueNotifications",
+      { body: { acknowledgements } },
+      timeoutMs !== undefined ? { timeoutMs } : {},
+    );
+  } catch (error) {
+    return mapPlatformIssueError(error);
+  }
+}
+
+async function readPlatformIssue(
+  control: OpenCloudClient,
+  issueNumber: string,
+): Promise<UserPlatformIssue> {
+  try {
+    return await control.call("getPlatformIssue", { issueNumber });
+  } catch (error) {
+    return mapPlatformIssueError(error, issueNumber);
+  }
+}
+
+async function confirmedAcknowledgedNumbers(
+  control: OpenCloudClient,
+  ackItems: AckPlatformIssueNotificationsRequest["acknowledgements"],
+  acknowledgedCount: number,
+): Promise<number[]> {
+  if (acknowledgedCount <= 0 || ackItems.length === 0) return [];
+  if (acknowledgedCount >= ackItems.length) {
+    return ackItems.map((item) => item.issueNumber);
+  }
+  const confirmed: number[] = [];
+  for (const item of ackItems) {
+    try {
+      const latest = await readPlatformIssue(control, String(item.issueNumber));
+      if (isTerminalIssueStatus(latest.status) && !latest.notificationPending) {
+        confirmed.push(item.issueNumber);
+      }
+    } catch {
+      // Leave unconfirmed issues tracked locally.
+    }
+  }
+  return confirmed;
 }
 
 type InvalidWorkspacePin = {
@@ -623,11 +737,16 @@ async function managementAuthority(): Promise<{
   const apiUrl = normalizeApiUrl(targetApiUrl());
   const account = await credentialStore.loadAccount(apiUrl);
   if (account) {
-    const fresh = await freshAccountCredential(credentialStore, apiUrl);
+    const initial = (await freshAccountCredential(credentialStore, apiUrl))
+      .credential;
     return {
       control: new OpenCloudClient({
         apiUrl,
-        token: fresh.credential.accessToken,
+        tokenProvider: createRefreshingAccountTokenProvider(
+          initial,
+          async () =>
+            (await freshAccountCredential(credentialStore, apiUrl)).credential,
+        ),
       }),
       apiUrl,
       source: "account-login",
@@ -3112,6 +3231,359 @@ telemetry
   .action(() => {
     errorReporter.configure(false);
     output(errorReporter.status());
+  });
+
+const issue = program
+  .command("issue")
+  .description("Submit and track OpenCloud platform issues");
+
+issue
+  .command("submit")
+  .description("Submit a platform issue and receive a unique issue number for status tracking")
+  .requiredOption("--title <title>", "short summary of the platform issue (1-300 characters)")
+  .option("--details <text>", "reproduction steps, expected vs. actual behavior, or extra context")
+  .option("--details-file <path>", "read issue details from a UTF-8 file instead of --details")
+  .option("--error <text>", "error output or stack trace to attach (redacted on the server)")
+  .option("--app <app-id>", "associated OpenCloud app UUID")
+  .option("--request-id <id>", "x-request-id from a failing OpenCloud API call")
+  .option("--operation-id <uuid>", "failing OpenCloud operation UUID")
+  .option("--command <name>", "command or workflow being run when the issue happened")
+  .option("--idempotency-key <key>", "optional stable key (8-200 characters) to safely retry submission without creating duplicates")
+  .option("--follow", "wait until the issue reaches resolved or wont_fix", false)
+  .option("--interval <seconds>", "poll interval while waiting with --follow", "10")
+  .option("--timeout <seconds>", "maximum follow time in seconds with --follow", "900")
+  .action(async (options) => {
+    if (options.details !== undefined && options.detailsFile !== undefined) {
+      throw callerFailure(
+        new CliContractError(
+          "INVALID_OPTIONS",
+          "Pass --details or --details-file, not both.",
+        ),
+      );
+    }
+    const details =
+      options.detailsFile !== undefined
+        ? await readFile(callerPath(String(options.detailsFile)), "utf8").catch(
+            (error: unknown) => {
+              throw callerFailure(error);
+            },
+          )
+        : options.details !== undefined
+          ? String(options.details)
+          : undefined;
+    const idempotencyKey = parseOptionalIssueIdempotencyKey(options.idempotencyKey);
+    const intervalMs = options.follow
+      ? parseBoundedNumber(options.interval, "--interval", 0.05, 300, false) * 1_000
+      : 0;
+    const timeoutMs = options.follow
+      ? parseBoundedNumber(options.timeout, "--timeout", 0.1, 86_400, false) * 1_000
+      : 0;
+    const input = computeInput("submitPlatformIssue", {
+      body: {
+        title: String(options.title),
+        ...(details !== undefined ? { details } : {}),
+        ...(options.error !== undefined ? { errorText: String(options.error) } : {}),
+        ...(options.app !== undefined ? { appId: String(options.app) } : {}),
+        ...(options.requestId !== undefined ? { requestId: String(options.requestId) } : {}),
+        ...(options.operationId !== undefined ? { operationId: String(options.operationId) } : {}),
+        ...(options.command !== undefined ? { command: String(options.command) } : {}),
+        client: {
+          name: "opencloud-cli",
+          version: CLI_VERSION,
+          platform: process.platform,
+          arch: process.arch,
+          runtime: runtimeDescription(),
+        },
+      },
+    });
+    const { control, apiUrl } = await managementAuthority();
+    let submitted: UserPlatformIssue;
+    try {
+      submitted = await control.call(
+        "submitPlatformIssue",
+        input,
+        idempotencyKey ? { idempotencyKey } : {},
+      );
+    } catch (error) {
+      return mapPlatformIssueError(error);
+    }
+    if (!isTerminalIssueStatus(submitted.status) || submitted.notificationPending) {
+      try {
+        recordTrackedIssue(trackedIssuesFile(), apiUrl, submitted.issueNumber);
+      } catch {
+        // Local notification tracking never fails an accepted issue submission.
+      }
+    }
+    if (!options.follow) {
+      output(submitted);
+      return;
+    }
+    const followed = await followPlatformIssue({
+      issueNumber: String(submitted.issueNumber),
+      initial: submitted,
+      readIssue: (number) => readPlatformIssue(control, number),
+      acknowledge: (items) => ackPlatformIssueNotifications(control, items),
+      intervalMs,
+      timeoutMs,
+    });
+    if (isTerminalIssueStatus(followed.status) && !followed.notificationPending) {
+      try {
+        removeTrackedIssues(trackedIssuesFile(), apiUrl, [followed.issueNumber]);
+      } catch {
+        // Best-effort local cleanup.
+      }
+    }
+    output(followed);
+  });
+
+issue
+  .command("list")
+  .description("List platform issues you submitted")
+  .addOption(
+    new Option("--status <status>", "filter by status (open is new + in_progress)")
+      .choices([...USER_PLATFORM_ISSUE_LIST_STATUSES])
+      .default("all"),
+  )
+  .option("--unseen", "show only issues with unacknowledged resolution notifications", false)
+  .option("--limit <number>", "maximum issues per page (1-100)", "50")
+  .option("--cursor <cursor>", "pagination cursor from a previous issue list response")
+  .option("--ack", "acknowledge pending resolution notifications in the returned page", false)
+  .action(async (options) => {
+    const limit = parseDecimalInteger(options.limit, "--limit", 1, 100);
+    const input = computeInput("listPlatformIssues", {
+      query: {
+        status: options.status,
+        ...(options.unseen ? { unseen: "true" } : {}),
+        limit,
+        ...(options.cursor !== undefined ? { cursor: String(options.cursor) } : {}),
+      },
+    });
+    const { control, apiUrl } = await managementAuthority();
+    let page;
+    try {
+      page = await control.call("listPlatformIssues", input);
+    } catch (error) {
+      return mapPlatformIssueError(error);
+    }
+    const alreadyCleared = page.issues
+      .filter((item) => isTerminalIssueStatus(item.status) && !item.notificationPending)
+      .map((item) => item.issueNumber);
+    if (!options.ack) {
+      if (alreadyCleared.length > 0) {
+        try {
+          removeTrackedIssues(trackedIssuesFile(), apiUrl, alreadyCleared);
+        } catch {
+          // Best-effort local cleanup.
+        }
+      }
+      output(page);
+      return;
+    }
+    const ackItems = buildAckPayload(page.issues);
+    if (ackItems.length === 0) {
+      if (alreadyCleared.length > 0) {
+        try {
+          removeTrackedIssues(trackedIssuesFile(), apiUrl, alreadyCleared);
+        } catch {
+          // Best-effort local cleanup.
+        }
+      }
+      output({ ...page, acknowledged: 0 });
+      return;
+    }
+    const result = await ackPlatformIssueNotifications(control, ackItems);
+    const ackedNumbers = ackItems.map((item) => item.issueNumber);
+    const ackedSet = new Set(ackedNumbers);
+    const allCleared =
+      result.acknowledged === ackItems.length
+        ? [...alreadyCleared, ...ackedNumbers]
+        : alreadyCleared;
+    if (allCleared.length > 0) {
+      try {
+        removeTrackedIssues(trackedIssuesFile(), apiUrl, allCleared);
+      } catch {
+        // Best-effort local cleanup.
+      }
+    }
+    output({
+      ...page,
+      ...(result.acknowledged === ackItems.length
+        ? {
+            issues: page.issues.map((item) =>
+              ackedSet.has(item.issueNumber)
+                ? { ...item, notificationPending: false }
+                : item,
+            ),
+            pendingNotificationCount: Math.max(
+              0,
+              page.pendingNotificationCount - result.acknowledged,
+            ),
+          }
+        : {}),
+      acknowledged: result.acknowledged,
+    });
+  });
+
+issue
+  .command("get")
+  .description("Inspect one platform issue you submitted by its issue number")
+  .argument("<issue-number>", "unique positive integer issue number (for example 42 or #42)")
+  .option("--follow", "wait until the issue reaches resolved or wont_fix", false)
+  .option("--interval <seconds>", "poll interval while waiting with --follow", "10")
+  .option("--timeout <seconds>", "maximum follow time in seconds with --follow", "900")
+  .option("--ack", "acknowledge a pending resolution notification for this issue", false)
+  .action(async (rawIssueNumber, options) => {
+    const issueNumber = parseIssueNumberArg(String(rawIssueNumber));
+    const intervalMs = options.follow
+      ? parseBoundedNumber(options.interval, "--interval", 0.05, 300, false) * 1_000
+      : 0;
+    const timeoutMs = options.follow
+      ? parseBoundedNumber(options.timeout, "--timeout", 0.1, 86_400, false) * 1_000
+      : 0;
+    const { control, apiUrl } = await managementAuthority();
+    let current = await readPlatformIssue(control, issueNumber);
+    if (options.follow) {
+      current = await followPlatformIssue({
+        issueNumber,
+        initial: current,
+        readIssue: (number) => readPlatformIssue(control, number),
+        acknowledge: (items) => ackPlatformIssueNotifications(control, items),
+        intervalMs,
+        timeoutMs,
+      });
+    } else if (options.ack) {
+      const ackItems = buildAckPayload([current]);
+      if (ackItems.length > 0) {
+        const result = await ackPlatformIssueNotifications(control, ackItems);
+        if (result.acknowledged > 0) {
+          current = { ...current, notificationPending: false };
+        }
+      }
+    }
+    if (isTerminalIssueStatus(current.status) && !current.notificationPending) {
+      try {
+        removeTrackedIssues(trackedIssuesFile(), apiUrl, [current.issueNumber]);
+      } catch {
+        // Best-effort local cleanup.
+      }
+    }
+    output(current);
+  });
+
+issue
+  .command("ack")
+  .description("Acknowledge pending resolution notifications for tracked platform issues")
+  .argument("[issue-numbers...]", "issue numbers to acknowledge (for example 42 or #42)")
+  .option("--all", "acknowledge all pending resolution notifications", false)
+  .action(async (rawIssueNumbers: string[], options) => {
+    const numbers = [
+      ...new Set(rawIssueNumbers.map((value) => parseIssueNumberArg(String(value)))),
+    ];
+    if (options.all && numbers.length > 0) {
+      throw callerFailure(
+        new CliContractError(
+          "INVALID_OPTIONS",
+          "Pass issue numbers or --all, not both.",
+        ),
+      );
+    }
+    if (!options.all && numbers.length === 0) {
+      throw callerFailure(
+        new CliContractError(
+          "INVALID_OPTIONS",
+          "Pass one or more issue numbers or --all.",
+        ),
+      );
+    }
+    if (numbers.length > 100) {
+      throw callerFailure(
+        new CliContractError(
+          "INVALID_OPTION",
+          "At most 100 issue numbers can be acknowledged in one command.",
+        ),
+      );
+    }
+    const { control, apiUrl } = await managementAuthority();
+    if (options.all) {
+      let totalAcknowledged = 0;
+      const ackedIssueNumbers: number[] = [];
+      for (let round = 0; round < 20; round += 1) {
+        let page;
+        try {
+          page = await control.call("listPlatformIssues", {
+            query: { status: "all", unseen: "true", limit: 100 },
+          });
+        } catch (error) {
+          return mapPlatformIssueError(error);
+        }
+        const ackItems = buildAckPayload(page.issues);
+        if (ackItems.length === 0) break;
+        const result = await ackPlatformIssueNotifications(control, ackItems);
+        if (result.acknowledged === 0) break;
+        totalAcknowledged += result.acknowledged;
+        const confirmed = await confirmedAcknowledgedNumbers(
+          control,
+          ackItems,
+          result.acknowledged,
+        );
+        for (const issueNumber of confirmed) {
+          if (!ackedIssueNumbers.includes(issueNumber)) {
+            ackedIssueNumbers.push(issueNumber);
+          }
+        }
+        if (result.acknowledged === ackItems.length && page.nextCursor === null) {
+          break;
+        }
+        if (confirmed.length === 0) break;
+      }
+      if (ackedIssueNumbers.length > 0) {
+        try {
+          removeTrackedIssues(trackedIssuesFile(), apiUrl, ackedIssueNumbers);
+        } catch {
+          // Best-effort local cleanup.
+        }
+      }
+      output({ acknowledged: totalAcknowledged, issueNumbers: ackedIssueNumbers });
+      return;
+    }
+
+    const fetched: UserPlatformIssue[] = [];
+    for (const number of numbers) {
+      fetched.push(await readPlatformIssue(control, number));
+    }
+    const ackItems = buildAckPayload(fetched);
+    const alreadyCleared = fetched
+      .filter((item) => isTerminalIssueStatus(item.status) && !item.notificationPending)
+      .map((item) => item.issueNumber);
+    if (ackItems.length === 0) {
+      if (alreadyCleared.length > 0) {
+        try {
+          removeTrackedIssues(trackedIssuesFile(), apiUrl, alreadyCleared);
+        } catch {
+          // Best-effort local cleanup.
+        }
+      }
+      output({ acknowledged: 0, issueNumbers: [] });
+      return;
+    }
+    const result = await ackPlatformIssueNotifications(control, ackItems);
+    const confirmed = await confirmedAcknowledgedNumbers(
+      control,
+      ackItems,
+      result.acknowledged,
+    );
+    const cleared = [...alreadyCleared, ...confirmed];
+    if (cleared.length > 0) {
+      try {
+        removeTrackedIssues(trackedIssuesFile(), apiUrl, cleared);
+      } catch {
+        // Best-effort local cleanup.
+      }
+    }
+    output({
+      acknowledged: result.acknowledged,
+      issueNumbers: confirmed,
+    });
   });
 
 const app = program.command("app").description("Manage OpenCloud apps");
