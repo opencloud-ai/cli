@@ -142,6 +142,16 @@ import {
 } from "./custom-integrations.js";
 
 export * from "./custom-integrations.js";
+import {
+  ackPlatformIssueNotificationsRequestSchema,
+  ackPlatformIssueNotificationsResponseSchema,
+  listUserPlatformIssuesQuerySchema,
+  listUserPlatformIssuesResponseSchema,
+  platformIssueNumberPathSchema,
+  submitPlatformIssueRequestSchema,
+  userPlatformIssueSchema,
+} from "./platform-issues.js";
+export * from "./platform-issues.js";
 
 import { integrationDefinitionSchema } from "./integration-manifest.js";
 
@@ -197,6 +207,8 @@ const platformVersionOutput = z.object({
      * run and answers DRAFT_VALIDATION_IN_PROGRESS while it lasts. Without
      * it, keep the earlier flow: a long wait, retrying FRONTEND_BUILD_BUSY. */
     pinnedDraftValidation: z.literal(1).optional(),
+    /** Authenticated callers can submit, list, inspect, and acknowledge resolution notifications for their own tracked platform issues. */
+    platformIssueSubmissions: z.literal(1).optional(),
   }),
 });
 
@@ -5736,6 +5748,57 @@ getAiConnectionModels: operation({
     output: z.object({ approvalUrl: z.url(), expiresAt: z.string() }),
     bodyKey: "body",
     idempotency: "required",
+  }),
+  submitPlatformIssue: operation({
+    method: "POST",
+    path: "/v1/platform-issues",
+    summary: "Submit a tracked platform issue",
+    description:
+      "Creates one reporter-owned platform issue with a unique issue number that the caller can track until resolution. Never exposes internal platform issues or other users' reports. Optional Idempotency-Key safely replays retries.",
+    auth: "bearer",
+    scopes: [],
+    input: z.object({ body: submitPlatformIssueRequestSchema }),
+    output: userPlatformIssueSchema,
+    bodyKey: "body",
+    idempotency: "optional",
+  }),
+  listPlatformIssues: operation({
+    method: "GET",
+    path: "/v1/platform-issues",
+    summary: "List your submitted platform issues",
+    description:
+      "Returns only platform issues submitted by the caller (further restricted to the active app or pinned workspace for app-scoped or sandbox-pinned credentials), newest first, with pendingNotificationCount for unseen terminal status updates.",
+    auth: "bearer",
+    scopes: [],
+    input: z.object({ query: listUserPlatformIssuesQuerySchema.optional() }),
+    output: listUserPlatformIssuesResponseSchema,
+    queryKey: "query",
+    idempotency: "none",
+  }),
+  getPlatformIssue: operation({
+    method: "GET",
+    path: "/v1/platform-issues/{issueNumber}",
+    summary: "Get the status of one submitted platform issue",
+    description:
+      "Returns the reporter-safe status projection for one platform issue submitted by the caller in the current scope. Nonexistent, internal, and other callers' issues all return 404.",
+    auth: "bearer",
+    scopes: [],
+    input: z.object({ issueNumber: platformIssueNumberPathSchema }),
+    output: userPlatformIssueSchema,
+    idempotency: "none",
+  }),
+  acknowledgePlatformIssueNotifications: operation({
+    method: "POST",
+    path: "/v1/platform-issues/notifications/ack",
+    summary: "Acknowledge platform issue resolution notifications",
+    description:
+      "Marks terminal status updates (resolved or wont_fix) as seen by the caller when the current issue status and statusChangedAt match, so CLI resolution notifications are shown once per transition.",
+    auth: "bearer",
+    scopes: [],
+    input: z.object({ body: ackPlatformIssueNotificationsRequestSchema }),
+    output: ackPlatformIssueNotificationsResponseSchema,
+    bodyKey: "body",
+    idempotency: "intrinsic",
   }),
 } as const;
 

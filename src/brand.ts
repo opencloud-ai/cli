@@ -53,6 +53,7 @@ export const CLI_COMMANDS: readonly string[] = Object.freeze([
   "images",
   "init",
   "integration",
+  "issue",
   "jobs",
   "login",
   "logout",
