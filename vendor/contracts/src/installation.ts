@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { computeInstallationCapabilitiesSchema } from "./containers.js";
+import { objectStorageInstallationCapabilitiesSchema } from "./object-storage.js";
 
 /**
  * Installation capability switches projected to clients. They describe
@@ -21,6 +22,8 @@ export const installationCapabilitiesSchema = z
     organisationBilling: z.boolean().default(false),
     /** Supported runtime modes; payer eligibility and feature flags are separate. */
     compute: computeInstallationCapabilitiesSchema.prefault({}),
+    /** S3-compatible app object storage gateway capabilities. */
+    objectStorage: objectStorageInstallationCapabilitiesSchema.prefault({}),
   })
   .strip();
 

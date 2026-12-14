@@ -23,6 +23,10 @@ describe("installation capabilities contract", () => {
         imageRegistry: false,
         imageBuilds: false,
       },
+      objectStorage: {
+        s3: false,
+        s3VirtualHosts: false,
+      },
     });
     expect(installationViewSchema.parse({ schemaVersion: 1, capabilities: { organisations: false } }))
       .toMatchObject({ capabilities: { organisations: false, appAiSubscriptionConnections: true, organisationBilling: false } });
@@ -63,6 +67,10 @@ describe("installation capabilities contract", () => {
           scalingRules: false,
           imageRegistry: false,
           imageBuilds: false,
+        },
+        objectStorage: {
+          s3: false,
+          s3VirtualHosts: false,
         },
       });
     expect(controlPlaneOperations.getAccountWelcome.output.parse({

@@ -17,11 +17,44 @@ export interface InstallationTextFeatures {
   readonly organisations: boolean;
   /** The brand publishes the `opencloud-ai/agent-plugins` client plugin. */
   readonly clientPlugin: boolean;
+  /** Container compute (jobs, HTTP services, workers) is configured on the installation. */
+  readonly compute: boolean;
+  /** Persistent volumes for container services and workers are configured on the installation. */
+  readonly computeVolumes?: boolean;
+  /** Per-scope private app networks & scoped DNS are configured on the installation. */
+  readonly computeAppNetwork?: boolean;
+  /** Opt-in rolling container deployments are configured on the installation. */
+  readonly computeRollingDeploys?: boolean;
+  /** Live XFS container volume backups & restore are configured on the installation. */
+  readonly computeVolumeBackups?: boolean;
+  /** Declarative container scaling rules are configured on the installation. */
+  readonly computeScalingRules?: boolean;
+  /** Customer container image hosting and microVM Dockerfile building are configured. */
+  readonly imageBuilds: boolean;
+  /** Personal Agent Sandboxes (and their canonical `opencloud` CLI image) are offered. */
+  readonly sandbox: boolean;
+  /** Workspace plans and Stripe workspace billing (`ORGANISATION_BILLING_PROVIDER=stripe`) are enabled. */
+  readonly organisationBilling?: boolean;
+  /** S3-compatible app object storage gateway is configured on the installation. */
+  readonly objectStorageS3?: boolean;
 }
 
 /** The features the canonical OpenCloud sources describe. */
 export const CANONICAL_INSTALLATION_FEATURES: InstallationTextFeatures =
-  Object.freeze({ organisations: true, clientPlugin: true });
+  Object.freeze({
+    organisations: true,
+    clientPlugin: true,
+    compute: true,
+    computeVolumes: true,
+    computeAppNetwork: true,
+    computeRollingDeploys: true,
+    computeVolumeBackups: true,
+    computeScalingRules: true,
+    imageBuilds: true,
+    sandbox: true,
+    organisationBilling: true,
+    objectStorageS3: true,
+  });
 
 const CONDITIONS: Readonly<
   Record<string, (features: InstallationTextFeatures) => boolean>
@@ -30,9 +63,39 @@ const CONDITIONS: Readonly<
   personal: (features) => !features.organisations,
   "client-plugin": (features) => features.clientPlugin,
   "no-client-plugin": (features) => !features.clientPlugin,
+  compute: (features) => features.compute,
+  "no-compute": (features) => !features.compute,
+  "compute-volumes": (features) => Boolean(features.compute && features.computeVolumes),
+  "compute-volumes-no-backups": (features) =>
+    Boolean(features.compute && features.computeVolumes && !features.computeVolumeBackups),
+  "no-compute-volumes": (features) => Boolean(features.compute && !features.computeVolumes),
+  "compute-app-network": (features) => Boolean(features.compute && features.computeAppNetwork),
+  "compute-rolling-deploys": (features) => Boolean(features.compute && features.computeRollingDeploys),
+  "compute-volume-backups": (features) => Boolean(features.compute && features.computeVolumeBackups),
+  "no-compute-volume-backups": (features) => !Boolean(features.compute && features.computeVolumeBackups),
+  "compute-scaling-rules": (features) => Boolean(features.compute && features.computeScalingRules),
+  "image-builds": (features) => Boolean(features.compute && features.imageBuilds),
+  "no-image-builds": (features) => !Boolean(features.compute && features.imageBuilds),
+  "compute-no-image-builds": (features) => Boolean(features.compute && !features.imageBuilds),
+  "organisations-billing": (features) =>
+    Boolean(features.organisations && features.organisationBilling),
+  "compute-organisation-billing": (features) =>
+    Boolean(features.compute && features.organisations && features.organisationBilling),
+  "organisations-compute": (features) => Boolean(features.organisations && features.compute),
+  "organisations-image-builds": (features) =>
+    Boolean(features.organisations && features.compute && features.imageBuilds),
+  "organisations-no-image-builds": (features) =>
+    Boolean(features.organisations && !(features.compute && features.imageBuilds)),
+  "organisations-sandbox": (features) => features.organisations && features.sandbox,
+  "organisations-object-storage-s3": (features) =>
+    Boolean(features.organisations && features.objectStorageS3),
+  sandbox: (features) => features.sandbox,
+  "no-sandbox": (features) => !features.sandbox,
+  "object-storage-s3": (features) => Boolean(features.objectStorageS3),
+  "no-object-storage-s3": (features) => !Boolean(features.objectStorageS3),
 });
 
-const START = /^[ \t]*<!-- installation: ([a-z-]+) -->[ \t]*$/;
+const START = /^[ \t]*<!-- installation: ([a-z0-9-]+) -->[ \t]*$/;
 const END = /^[ \t]*<!-- \/installation -->[ \t]*$/;
 
 export function renderInstallationSections(

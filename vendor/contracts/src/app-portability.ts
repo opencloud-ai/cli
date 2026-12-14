@@ -1,8 +1,11 @@
 import { z } from "zod";
+import { S3_MAX_EXPORT_BYTES, s3CorsRuleSchema } from "./object-storage.js";
 
 export const portabilityLimits = {
   archiveBytes: 2 * 1024 * 1024 * 1024,
   expandedBytes: 2 * 1024 * 1024 * 1024,
+  s3ExportBytes: S3_MAX_EXPORT_BYTES, // 50 GiB S3 export cap (PLAN §10.3)
+  s3ZipMaxObjects: 5_000, // Keep ZIP entry count well below entries=10_000
   // These parts are parsed in memory; keep their former package-wide ceiling.
   metadataBytes: 128 * 1024 * 1024,
   rowBytes: 128 * 1024 * 1024,
@@ -101,9 +104,10 @@ export const appInstallManifestSchema = z
               "email",
               "ai",
               "containerImageBuilds",
+              "objectStorageS3",
             ]),
           )
-          .max(9),
+          .max(10),
         integrations: z.array(z.string().min(1).max(100)).max(20),
         secrets: z.array(z.string().regex(/^[A-Z][A-Z0-9_]{0,127}$/)).max(100),
       })
@@ -184,6 +188,45 @@ export const portableFileSchema = z
   })
   .strict();
 export type PortableFile = z.infer<typeof portableFileSchema>;
+
+export const portableS3BucketSchema = z
+  .object({
+    sourceBucketName: z.string().min(3).max(63),
+    logicalName: z.string().min(1).max(40).nullable(),
+    corsRules: z.array(s3CorsRuleSchema).max(100).default([]),
+  })
+  .strict();
+export type PortableS3Bucket = z.infer<typeof portableS3BucketSchema>;
+
+export const portableS3ObjectSchema = z
+  .object({
+    exportId: z.uuid(),
+    sourceBucketName: z.string().min(3).max(63),
+    key: z.string().min(1).max(1_024),
+    sizeBytes: z.number().int().nonnegative().max(portabilityLimits.s3ExportBytes),
+    sha256: digest,
+    etag: z.string().min(1).max(256),
+    contentType: z.string().min(1).max(256),
+    contentEncoding: z.string().max(256).nullable().default(null),
+    contentDisposition: z.string().max(512).nullable().default(null),
+    contentLanguage: z.string().max(256).nullable().default(null),
+    cacheControl: z.string().max(512).nullable().default(null),
+    expiresHeader: z.string().max(256).nullable().default(null),
+    userMetadata: z.record(z.string(), z.string()).default({}),
+    tags: z.record(z.string(), z.string()).default({}),
+    checksums: z.record(z.string(), z.string()).default({}),
+  })
+  .strict();
+export type PortableS3Object = z.infer<typeof portableS3ObjectSchema>;
+
+export const portableS3IndexSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    buckets: z.array(portableS3BucketSchema).max(500),
+    objects: z.array(portableS3ObjectSchema).max(portabilityLimits.s3ZipMaxObjects),
+  })
+  .strict();
+export type PortableS3Index = z.infer<typeof portableS3IndexSchema>;
 
 export const appPackageSchema = z
   .object({

@@ -16,6 +16,7 @@ import {
   cliBundleWarnings,
   OPEN_CLOUD_E2E_TEST_MAX_BYTES,
   OPEN_CLOUD_E2E_TEST_PATH,
+  serializeBundleManifest,
 } from "./bundle.js";
 
 const temporary: string[] = [];
@@ -1211,6 +1212,188 @@ containers:
       expect(api.dependsOn).toEqual([{ name: "db", condition: "ready" }]);
       expect(api.service.scaling.rules?.[0]).toMatchObject({ type: "cpu", thresholdPercent: 70 });
     }
+  });
+
+  it("bundles schema-3 storage.s3 declarations and preserves them in opencloud.json", async () => {
+    const directory = await temporaryDirectory();
+    await writeFile(
+      path.join(directory, "opencloud.yaml"),
+      `
+schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+frontend:
+  container: web
+storage:
+  s3:
+    buckets:
+      - uploads
+      - exports
+    awsEnvironment: true
+containers:
+  - name: web
+    kind: service
+    image: registry.example/web:latest
+    service:
+      startupProbe: { path: /health }
+      readinessProbe: { path: /health }
+`,
+    );
+    const bundle = await buildBundle(directory, { platformFrontend: true });
+    expect(bundle.manifest.schemaVersion).toBe(3);
+    if (bundle.manifest.schemaVersion === 3) {
+      expect(bundle.manifest.storage).toEqual({
+        s3: {
+          enabled: true,
+          buckets: ["uploads", "exports"],
+          awsEnvironment: true,
+        },
+      });
+    }
+    const archived = await readArchivedManifest(directory, bundle.archive);
+    expect(archived.storage).toEqual({
+      s3: {
+        enabled: true,
+        buckets: ["uploads", "exports"],
+        awsEnvironment: true,
+      },
+    });
+    expect(JSON.parse(serializeBundleManifest(bundle.manifest)).storage).toEqual({
+      s3: {
+        enabled: true,
+        buckets: ["uploads", "exports"],
+        awsEnvironment: true,
+      },
+    });
+
+    const boolDir = await temporaryDirectory();
+    await mkdir(path.join(boolDir, "frontend"));
+    await writeFile(path.join(boolDir, "frontend", "index.html"), "<!doctype html>");
+    for (const flag of [true, false]) {
+      await writeFile(
+        path.join(boolDir, "opencloud.yaml"),
+        `
+schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+frontend:
+  directory: frontend
+storage:
+  s3: ${flag}
+`,
+      );
+      const boolBundle = await buildBundle(boolDir);
+      expect(boolBundle.manifest.schemaVersion).toBe(3);
+      if (boolBundle.manifest.schemaVersion === 3) {
+        expect(boolBundle.manifest.storage).toEqual({ s3: flag });
+      }
+      expect((await readArchivedManifest(boolDir, boolBundle.archive)).storage).toEqual({
+        s3: flag,
+      });
+      expect(JSON.parse(serializeBundleManifest(boolBundle.manifest)).storage).toEqual({
+        s3: flag,
+      });
+    }
+  });
+
+  it("rejects duplicate storage.s3 buckets, AWS env/secret collisions, and legacy schema-2 storage", async () => {
+    const dupDir = await temporaryDirectory();
+    await mkdir(path.join(dupDir, "frontend"));
+    await writeFile(path.join(dupDir, "frontend", "index.html"), "<!doctype html>");
+    await writeFile(
+      path.join(dupDir, "opencloud.yaml"),
+      `
+schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+frontend:
+  directory: frontend
+storage:
+  s3:
+    buckets: [uploads, uploads]
+`,
+    );
+    await expect(buildBundle(dupDir)).rejects.toThrow(/Duplicate logical S3 bucket name/);
+
+    const awsDir = await temporaryDirectory();
+    await writeFile(
+      path.join(awsDir, "opencloud.yaml"),
+      `
+schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+frontend:
+  container: web
+storage:
+  s3:
+    awsEnvironment: true
+containers:
+  - name: web
+    kind: service
+    image: registry.example/web:latest
+    env:
+      AWS_ACCESS_KEY_ID: custom
+    service:
+      startupProbe: { path: /health }
+      readinessProbe: { path: /health }
+`,
+    );
+    await expect(buildBundle(awsDir, { platformFrontend: true })).rejects.toThrow(
+      /conflicts with storage\.s3\.awsEnvironment/,
+    );
+
+    const awsSecretDir = await temporaryDirectory();
+    await writeFile(
+      path.join(awsSecretDir, "opencloud.yaml"),
+      `
+schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+frontend:
+  container: web
+secrets:
+  EXTERNAL_AWS_SECRET: required
+storage:
+  s3:
+    awsEnvironment: true
+containers:
+  - name: web
+    kind: service
+    image: registry.example/web:latest
+    secrets:
+      AWS_SECRET_ACCESS_KEY: EXTERNAL_AWS_SECRET
+    service:
+      startupProbe: { path: /health }
+      readinessProbe: { path: /health }
+`,
+    );
+    await expect(buildBundle(awsSecretDir, { platformFrontend: true })).rejects.toThrow(
+      /Container secret AWS_SECRET_ACCESS_KEY conflicts with storage\.s3\.awsEnvironment/,
+    );
+
+    const legacyDir = await temporaryDirectory();
+    await mkdir(path.join(legacyDir, "frontend"));
+    await writeFile(path.join(legacyDir, "frontend", "index.html"), "<!doctype html>");
+    await writeManifest(
+      legacyDir,
+      `
+frontend:
+  directory: frontend
+storage:
+  access: user
+`,
+    );
+    await expect(buildBundle(legacyDir)).rejects.toThrow(
+      /Manifest schema 2 replaces storage with files/,
+    );
+
+    await writeManifest(
+      legacyDir,
+      `
+frontend:
+  directory: frontend
+storage:
+  s3: true
+`,
+    );
+    await expect(buildBundle(legacyDir)).rejects.toThrow(
+      /Manifest schema 2 replaces storage with files/,
+    );
   });
 });
 

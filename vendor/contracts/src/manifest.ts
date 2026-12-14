@@ -8,6 +8,11 @@ import {
   containerDeployStrategySchema,
   containerNameSchema,
 } from "./containers.js";
+import {
+  manifestStorageSchema,
+  normalizeManifestStorageS3,
+  S3_AWS_ENVIRONMENT_NAMES,
+} from "./object-storage.js";
 import { appRoutesSchema, compileAppRoutes, matchAppRoute, parseAppRouteRequest, AppRouteError } from "./app-routes.js";
 import {
   alertAggregationSchema,
@@ -444,6 +449,7 @@ export const openCloudManifestV3Schema = z
       .strict()
       .optional(),
     routes: appRoutesSchema.optional(),
+    storage: manifestStorageSchema.optional(),
     provides: z
       .object({ integration: providedIntegrationSchema })
       .strict()
@@ -468,6 +474,7 @@ export const authoredOpenCloudManifestV3Schema = z
       .strict()
       .optional(),
     routes: appRoutesSchema.optional(),
+    storage: manifestStorageSchema.optional(),
     provides: z
       .object({ integration: providedIntegrationSchema })
       .strict()
@@ -542,6 +549,43 @@ function refineOpenCloudManifest(
         if ("container" in route && !serviceNames.has(route.container)) context.addIssue({ code: "custom", path: ["routes", index, "container"], message: "Container route must reference a declared service" });
         if ("asset" in route && "container" in manifest.frontend) context.addIssue({ code: "custom", path: ["routes", index, "asset"], message: "Asset routes require a static frontend directory" });
       });
+      const storageS3 = normalizeManifestStorageS3(manifest.storage);
+      if (storageS3.enabled) {
+        const seenBuckets = new Set<string>();
+        storageS3.buckets.forEach((logicalName, index) => {
+          if (seenBuckets.has(logicalName)) {
+            context.addIssue({
+              code: "custom",
+              path: ["storage", "s3", "buckets", index],
+              message: `Duplicate logical S3 bucket name: ${logicalName}`,
+            });
+          }
+          seenBuckets.add(logicalName);
+        });
+        if (storageS3.awsEnvironment) {
+          const reservedAws = new Set<string>(S3_AWS_ENVIRONMENT_NAMES);
+          containers.forEach((definition, index) => {
+            for (const envName of Object.keys(definition.env ?? {})) {
+              if (reservedAws.has(envName)) {
+                context.addIssue({
+                  code: "custom",
+                  path: ["containers", index, "env", envName],
+                  message: `Container env ${envName} conflicts with storage.s3.awsEnvironment`,
+                });
+              }
+            }
+            for (const secretEnvName of Object.keys(definition.secrets ?? {})) {
+              if (reservedAws.has(secretEnvName)) {
+                context.addIssue({
+                  code: "custom",
+                  path: ["containers", index, "secrets", secretEnvName],
+                  message: `Container secret ${secretEnvName} conflicts with storage.s3.awsEnvironment`,
+                });
+              }
+            }
+          });
+        }
+      }
     }
     if (manifest.data?.search.length && !sdkVersionAtLeast(manifest.runtime.sdk.version, "2.4.0")) {
       context.addIssue({ code: "custom", path: ["data", "search"], message: "Data search requires runtime SDK version 2.4.0" });
@@ -970,9 +1014,19 @@ function assertNoLegacyManifestFields(value: unknown): void {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     const manifest = value as Record<string, unknown>;
     if ("storage" in manifest) {
-      throw new Error(
-        "Manifest schema 2 replaces storage with files; use files.access: user or app",
-      );
+      const storage = manifest.storage;
+      const isV3S3Storage =
+        manifest.schemaVersion === 3 &&
+        storage !== undefined &&
+        storage !== null &&
+        typeof storage === "object" &&
+        !Array.isArray(storage) &&
+        Object.keys(storage).every((key) => key === "s3");
+      if (!isV3S3Storage) {
+        throw new Error(
+          "Manifest schema 2 replaces storage with files; use files.access: user or app",
+        );
+      }
     }
     if ("requiredSecrets" in manifest) {
       throw new Error(

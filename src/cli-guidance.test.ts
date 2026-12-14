@@ -291,7 +291,52 @@ describe("validate", spawning, () => {
     const context = await workspace("validate-empty");
     const validated = await run(["validate", await app(context)], context);
     expect(validated.status, validated.stderr).toBe(0);
-    expect(JSON.parse(validated.stdout)).toMatchObject({ containers: [], routes: [] });
+    const summary = JSON.parse(validated.stdout) as Record<string, unknown>;
+    expect(summary).toMatchObject({ containers: [], routes: [] });
+    expect("storage" in summary).toBe(false);
+  });
+
+  it("includes storage.s3 declarations in validate output and formats invalid storage.s3 diagnostics clearly", async () => {
+    const objectContext = await workspace("validate-storage-s3-object");
+    const objectDir = await app(objectContext, [
+      "storage:",
+      "  s3:",
+      "    buckets: [uploads, exports]",
+      "    awsEnvironment: true",
+      "",
+    ].join("\n"));
+    const objectValidated = await run(["validate", objectDir], objectContext);
+    expect(objectValidated.status, objectValidated.stderr).toBe(0);
+    expect(JSON.parse(objectValidated.stdout).storage).toEqual({
+      s3: { enabled: true, buckets: ["uploads", "exports"], awsEnvironment: true },
+    });
+
+    for (const flag of [true, false]) {
+      const boolContext = await workspace(`validate-storage-s3-${flag}`);
+      const boolDir = await app(boolContext, `storage:\n  s3: ${flag}\n`);
+      const boolValidated = await run(["validate", boolDir], boolContext);
+      expect(boolValidated.status, boolValidated.stderr).toBe(0);
+      expect(JSON.parse(boolValidated.stdout).storage).toEqual({ s3: flag });
+    }
+
+    const invalidContext = await workspace("validate-storage-s3-invalid");
+    const invalidDir = await app(invalidContext, [
+      "storage:",
+      "  s3:",
+      "    bucket: uploads",
+      "",
+    ].join("\n"));
+    const invalidValidated = await run(["validate", invalidDir], invalidContext);
+    expect(invalidValidated.status).toBe(1);
+    expect(JSON.parse(invalidValidated.stderr)).toEqual({
+      ok: false,
+      error: {
+        code: "INVALID_MANIFEST",
+        message: 'opencloud.yaml has 1 problem: storage.s3: has unknown key "bucket"',
+        retryable: false,
+        issues: [{ path: "storage.s3", message: 'has unknown key "bucket"' }],
+      },
+    });
   });
 });
 
