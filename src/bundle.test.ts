@@ -1395,6 +1395,89 @@ storage:
       /Manifest schema 2 replaces storage with files/,
     );
   });
+
+  it("defaults container service concurrency to null and allows explicit null or 1..10000", async () => {
+    const defaultDir = await temporaryDirectory();
+    await writeFile(
+      path.join(defaultDir, "opencloud.yaml"),
+      `schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+runtime:
+  sdk:
+    version: 2.9.0
+frontend:
+  container: web
+containers:
+  - name: web
+    kind: service
+    image: registry.example.com/team/web:1
+    service:
+      startupProbe: { path: /health }
+      readinessProbe: { path: /health }
+`,
+    );
+    const defaultBundle = await buildBundle(defaultDir, { platformFrontend: true });
+    const defaultArchived = await readArchivedManifest(defaultDir, defaultBundle.archive);
+    expect((defaultArchived.containers as Array<{ service: { concurrency: number | null } }>)[0].service.concurrency).toBeNull();
+
+    const explicitDir = await temporaryDirectory();
+    await writeFile(
+      path.join(explicitDir, "opencloud.yaml"),
+      `schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+runtime:
+  sdk:
+    version: 2.9.0
+frontend:
+  container: web
+containers:
+  - name: web
+    kind: service
+    image: registry.example.com/team/web:1
+    service:
+      concurrency: 10000
+      scaling:
+        minInstances: 1
+        maxInstances: 3
+        rules:
+          - type: open_requests
+            threshold: 500
+      startupProbe: { path: /health }
+      readinessProbe: { path: /health }
+`,
+    );
+    const explicitBundle = await buildBundle(explicitDir, { platformFrontend: true });
+    const explicitArchived = await readArchivedManifest(explicitDir, explicitBundle.archive);
+    const explicitService = (
+      explicitArchived.containers as Array<{
+        service: { concurrency: number | null; scaling: { rules: Array<{ threshold: number }> } };
+      }>
+    )[0].service;
+    expect(explicitService.concurrency).toBe(10000);
+    expect(explicitService.scaling.rules[0].threshold).toBe(500);
+
+    const overflowDir = await temporaryDirectory();
+    await writeFile(
+      path.join(overflowDir, "opencloud.yaml"),
+      `schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+runtime:
+  sdk:
+    version: 2.9.0
+frontend:
+  container: web
+containers:
+  - name: web
+    kind: service
+    image: registry.example.com/team/web:1
+    service:
+      concurrency: 10001
+      startupProbe: { path: /health }
+      readinessProbe: { path: /health }
+`,
+    );
+    await expect(buildBundle(overflowDir, { platformFrontend: true })).rejects.toThrow();
+  });
 });
 
 async function e2eFixture(source?: string): Promise<string> {

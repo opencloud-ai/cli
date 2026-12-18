@@ -13,6 +13,9 @@ export const computeKindSchema = z.enum(["job", "service", "worker"]);
 /** The current ingress protocol (see COMPUTE_INGRESS_HEADERS). */
 export const COMPUTE_INGRESS_PROTOCOL = 1 as const;
 export const computeIngressProtocolSchema = z.number().int().min(1).max(1_000);
+/** Maximum explicit per-instance HTTP request concurrency (`null` means unlimited, bounded by the host). */
+export const COMPUTE_MAX_SERVICE_CONCURRENCY = 10_000 as const;
+export const computeServiceConcurrencySchema = z.number().int().min(1).max(COMPUTE_MAX_SERVICE_CONCURRENCY).nullable();
 export const computeEnvironmentSchema = z.enum(["production", "development"]);
 /**
  * Container sizes come in quarter steps (capacity PRD R6): 0.25–8 vCPU and
@@ -82,7 +85,7 @@ export const computeCommandSchema = z
 export const computeEnvironmentNameSchema = z.string().regex(/^[A-Z][A-Z0-9_]{0,127}$/);
 export const computeEnvironmentValuesSchema = z
   .record(computeEnvironmentNameSchema, noNul.max(65_536))
-  .refine((value) => Object.keys(value).length <= 64, "At most 64 environment entries");
+  .refine((value) => Object.keys(value).length <= 192, "At most 192 environment entries");
 export const computeApplicationPathSchema = z
   .string()
   .min(1)
@@ -361,6 +364,136 @@ export const COMPUTE_VOLUME_RESERVED_MOUNT_ROOTS = Object.freeze([
   "/var/lock",
   "/var/tmp",
 ] as const);
+export {
+  createTarVolumePathScanner,
+  imageVolumeAncestorPrefixes,
+  type TarVolumePathScanner,
+  type TarVolumeScanResult,
+} from "./tar-volume-scanner.js";
+export const COMPUTE_MAX_IMAGE_VOLUMES = 16;
+/** Image `VOLUME` targets already covered by fixed platform mounts (`/tmp`, `/run` tmpfs and `/work` scratch). */
+export const COMPUTE_PLATFORM_COVERED_IMAGE_VOLUMES = Object.freeze(["/tmp", "/run", "/work"] as const);
+const PLATFORM_COVERED_IMAGE_VOLUME_SET = new Set<string>(COMPUTE_PLATFORM_COVERED_IMAGE_VOLUMES);
+const IMAGE_VOLUME_PATH_PATTERN = /^\/[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*$/;
+
+export const computeImageVolumePathSchema = z
+  .string()
+  .min(2)
+  .max(240)
+  .regex(IMAGE_VOLUME_PATH_PATTERN, "Image volume path must be a normalized absolute POSIX path")
+  .refine(
+    (value) => value.split("/").slice(1).every((segment) => segment !== "." && segment !== ".."),
+    "Image volume path must not contain relative segments",
+  )
+  .refine(
+    (value) =>
+      PLATFORM_COVERED_IMAGE_VOLUME_SET.has(value) ||
+      (value !== "/var" &&
+        COMPUTE_VOLUME_RESERVED_MOUNT_ROOTS.every((root) => value !== root && !value.startsWith(`${root}/`))),
+    "Image volume path targets a reserved system or runtime directory",
+  );
+export const computeImageVolumePathsSchema = z.array(computeImageVolumePathSchema).max(COMPUTE_MAX_IMAGE_VOLUMES);
+
+function compareMountPathsByDepth(a: string, b: string): number {
+  const depthDiff = a.split("/").length - b.split("/").length;
+  return depthDiff !== 0 ? depthDiff : a.localeCompare(b);
+}
+
+function isPlainEmptyObject(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype &&
+    Object.keys(value as Record<string, unknown>).length === 0
+  );
+}
+
+/**
+ * Validates and canonicalizes OCI/Docker image `config.Volumes` entries.
+ * Enforces the OCI empty-object value shape (`{}`) and permits bounded non-reserved POSIX paths
+ * (plus exact platform-mounted `/tmp`, `/run`, `/work`), allowing a single trailing slash
+ * (matching Moby `path.Clean`) while rejecting reserved system roots, relative segments,
+ * duplicate slashes, control characters, malformed values, and excessive counts.
+ */
+export function normalizeImageVolumePaths(
+  volumes: unknown,
+): { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  if (volumes === undefined || volumes === null) {
+    return { ok: true, paths: [] };
+  }
+  if (typeof volumes !== "object" || Array.isArray(volumes) || Object.getPrototypeOf(volumes) !== Object.prototype) {
+    return { ok: false, reason: "invalid_type" };
+  }
+  const entries = Object.entries(volumes as Record<string, unknown>);
+  if (entries.length > COMPUTE_MAX_IMAGE_VOLUMES) {
+    return { ok: false, reason: "too_many_volumes" };
+  }
+  const normalized = new Set<string>();
+  for (const [raw, val] of entries) {
+    if (!isPlainEmptyObject(val)) {
+      return { ok: false, reason: "invalid_value" };
+    }
+    if (
+      typeof raw !== "string" ||
+      raw.length < 2 ||
+      raw.length > 241 ||
+      raw.includes("//") ||
+      raw.includes("\\") ||
+      /[\u0000-\u001f\u007f]/.test(raw)
+    ) {
+      return { ok: false, reason: "invalid_path" };
+    }
+    const candidate = raw.endsWith("/") ? raw.slice(0, -1) : raw;
+    if (
+      candidate.length < 2 ||
+      candidate.length > 240 ||
+      !IMAGE_VOLUME_PATH_PATTERN.test(candidate) ||
+      candidate.split("/").slice(1).some((segment) => segment === "." || segment === "..")
+    ) {
+      return { ok: false, reason: "invalid_path" };
+    }
+    if (!PLATFORM_COVERED_IMAGE_VOLUME_SET.has(candidate)) {
+      if (
+        candidate === "/var" ||
+        COMPUTE_VOLUME_RESERVED_MOUNT_ROOTS.some(
+          (root) => candidate === root || candidate.startsWith(`${root}/`),
+        )
+      ) {
+        return { ok: false, reason: "reserved_path" };
+      }
+    }
+    normalized.add(candidate);
+  }
+  return { ok: true, paths: [...normalized].sort(compareMountPathsByDepth) };
+}
+
+/**
+ * Resolves which validated image `VOLUME` targets require scratch-backed ephemeral bind mounts
+ * so Docker never provisions unquota'd anonymous volumes or runs root `copyData` copy-up.
+ * Rejects any uncovered image `VOLUME` nested strictly inside a declared persistent volume.
+ */
+export function computeImageEphemeralVolumePaths(
+  imageVolumePaths: readonly string[],
+  persistentMountPaths: readonly string[],
+):
+  | { readonly ok: true; readonly ephemeralPaths: readonly string[] }
+  | { readonly ok: false; readonly conflictingPath: string; readonly persistentPath: string } {
+  const persistentSet = new Set(persistentMountPaths);
+  const ephemeral = new Set<string>();
+  for (const volumePath of imageVolumePaths) {
+    if (PLATFORM_COVERED_IMAGE_VOLUME_SET.has(volumePath) || persistentSet.has(volumePath)) {
+      continue;
+    }
+    for (const persistentPath of persistentMountPaths) {
+      if (volumePath.startsWith(`${persistentPath}/`)) {
+        return { ok: false, conflictingPath: volumePath, persistentPath };
+      }
+    }
+    ephemeral.add(volumePath);
+  }
+  return { ok: true, ephemeralPaths: [...ephemeral].sort(compareMountPathsByDepth) };
+}
 export const computeVolumeSizeGiBSchema = z.union([
   z.literal(1),
   z.literal(2),
@@ -433,6 +566,8 @@ export const computeVerifiedImageReceiptSchema = z
     ),
     os: z.literal("linux"),
     architecture: z.literal("amd64"),
+    /** Normalized non-reserved image `VOLUME` paths retained from verification; omitted when empty. */
+    imageVolumes: computeImageVolumePathsSchema.optional(),
   })
   .strict();
 export type ComputeVerifiedImageReceipt = z.infer<typeof computeVerifiedImageReceiptSchema>;
@@ -457,7 +592,7 @@ export const computeLaunchRequestSchema = z
      */
     secretVersions: z
       .record(computeEnvironmentNameSchema, z.string().min(1).max(200))
-      .refine((value) => Object.keys(value).length <= 64, "At most 64 secret entries")
+      .refine((value) => Object.keys(value).length <= 192, "At most 192 secret entries")
       .optional(),
     egress: z.enum(["internet-http", "none"]),
     startupTimeoutSeconds: z.number().int().min(1).max(300),
@@ -487,7 +622,7 @@ export const computeLaunchRequestSchema = z
     service: z
       .object({
         port: z.number().int().min(1024).max(65_535),
-        concurrency: z.number().int().min(1).max(100),
+        concurrency: computeServiceConcurrencySchema,
         startupProbe: computeProbeSchema,
         readinessProbe: computeProbeSchema,
         livenessProbe: computeProbeSchema.optional(),
@@ -1290,6 +1425,9 @@ export const computeWorkerHelloSchema = z
         /** Advertised by workers that run containers sized in quarter steps
          * (capacity PRD R6); without it the host only gets whole sizes. */
         fractionalSizes: z.boolean().optional(),
+        /** Advertised by workers that cover validated OCI image `VOLUME` targets safely
+         * without anonymous Docker volumes. */
+        imageVolumes: z.boolean().optional(),
       })
       .strict(),
     capacity: z
@@ -1647,7 +1785,7 @@ export const computeRouteGrantSchema = z
     workloadName: computeNameSchema,
     routeGeneration: computeGenerationSchema,
     candidate: z.boolean(),
-    concurrency: z.number().int().min(1).max(1_000),
+    concurrency: computeServiceConcurrencySchema,
     issuedAt: computeTimestampSchema,
     expiresAt: computeTimestampSchema,
     signature: z.string().min(32).max(4_096),
@@ -1679,7 +1817,7 @@ export const computeRouteRevisionSchema = z
      * host full. A request that waits its admission deadline without a ready
      * copy is answered with it (nothing billed), not as a slow start. */
     unavailable: z.enum(["COMPUTE_HOST_UNAVAILABLE", "COMPUTE_NO_CAPACITY"]).optional(),
-    concurrency: z.number().int().min(1).max(1_000),
+    concurrency: computeServiceConcurrencySchema,
     instances: z
       .array(
         z
@@ -2339,6 +2477,7 @@ export const computeImageVerifyPromoteResponseSchema = z
     os: z.literal("linux"),
     architecture: z.literal("amd64"),
     blobs: z.array(computeVerifiedBlobRecordSchema).max(300),
+    imageVolumes: computeImageVolumePathsSchema.optional(),
     promoted: z.literal(true),
   })
   .strict();
@@ -2368,6 +2507,7 @@ export const computeImageVerifyDirectResponseSchema = z
     os: z.literal("linux"),
     architecture: z.literal("amd64"),
     blobs: z.array(computeVerifiedBlobRecordSchema).max(300),
+    imageVolumes: computeImageVolumePathsSchema.optional(),
   })
   .strict();
 export type ComputeImageVerifyDirectResponse = z.infer<typeof computeImageVerifyDirectResponseSchema>;
@@ -2534,6 +2674,7 @@ export const computeRegistryGateCommitManifestRequestSchema = z
     unpackedBytes: z.number().int().min(0).default(0),
     os: z.string().max(64).nullable().default(null),
     architecture: z.string().max(64).nullable().default(null),
+    imageVolumes: computeImageVolumePathsSchema.optional(),
   })
   .strict();
 export type ComputeRegistryGateCommitManifestRequest = z.infer<typeof computeRegistryGateCommitManifestRequestSchema>;

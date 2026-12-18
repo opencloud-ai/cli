@@ -1,5 +1,18 @@
 # Public platform snapshots
 
+## CLI 3.30.0 unlimited container service concurrency (`null` default, `1..10000` explicit bound)
+
+`compute-protocol/src/index.ts` (and `index.test.ts`, `tar-volume-scanner.ts`,
+`tar-volume-scanner.test.ts`) and `contracts/src/containers.ts` (and
+`containers.test.ts`) are verbatim snapshots from platform branch
+`remove-container-concurrency-limit` commit `20846c592` (rebased onto `main`
+`90ad2cb25`, including Docker `VOLUME` protocol helpers from `#616`). That adds
+`COMPUTE_MAX_SERVICE_CONCURRENCY` (`10_000`) and
+`computeServiceConcurrencySchema`, makes `service.concurrency` nullable with
+default `null` (unlimited per instance, bounded by host limits) and optional
+numeric ceiling `1..10_000`, and raises `open_requests` scaling rule
+`threshold` max from `100` to `10_000`.
+
 ## CLI 3.29.0 tracked platform issue submissions and resolution notifications
 
 `contracts/src/platform-issues.ts` is a verbatim snapshot from platform branch

@@ -32,7 +32,13 @@ describe("container manifest contracts", () => {
     expect(manifest.containers?.map(entry => entry.resources)).toEqual(Array.from({ length: 3 }, () => ({ cpu: 0.5, memoryGiB: 0.5, scratchGiB: 0.25 })));
     expect(manifest.containers?.[0]?.resources).toEqual(DEFAULT_CONTAINER_RESOURCES);
     expect(manifest.containers?.[0]).toMatchObject({ job: { timeoutSeconds: 900, queueTimeoutSeconds: 86400, concurrency: 1, maxAttempts: 1, retryExitCodes: [] } });
-    expect(manifest.containers?.[1]).toMatchObject({ service: { port: 8080, concurrency: 20, drainTimeoutSeconds: 30, scaling: { minInstances: 0, maxInstances: 5 } } });
+    expect(manifest.containers?.[1]).toMatchObject({ service: { port: 8080, concurrency: null, drainTimeoutSeconds: 30, scaling: { minInstances: 0, maxInstances: 5 } } });
+    expect(containerDefinitionSchema.parse({ ...service, service: { ...service.service, concurrency: null } })).toMatchObject({ service: { concurrency: null } });
+    expect(containerDefinitionSchema.parse({ ...service, service: { ...service.service, concurrency: 20 } })).toMatchObject({ service: { concurrency: 20 } });
+    expect(containerDefinitionSchema.parse({ ...service, service: { ...service.service, concurrency: 10_000, scaling: { minInstances: 1, maxInstances: 3, rules: [{ type: "open_requests", threshold: 500 }] } } })).toMatchObject({ service: { concurrency: 10_000 } });
+    expect(containerDefinitionSchema.safeParse({ ...service, service: { ...service.service, concurrency: 0 } }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({ ...service, service: { ...service.service, concurrency: 10_001 } }).success).toBe(false);
+    expect(containerDefinitionSchema.safeParse({ ...service, service: { ...service.service, scaling: { minInstances: 1, maxInstances: 3, rules: [{ type: "open_requests", threshold: 10_001 }] } } }).success).toBe(false);
     expect(manifest.containers?.[2]).toMatchObject({ worker: { replicas: 1, maxReplicas: 1, restart: "always" } });
     expect(normalizeComputeResources({ cpu: 2, memoryGiB: 4, scratchGiB: 10 })).toEqual({ vcpu: 2, memoryMib: 4096, scratchMib: 10240 });
     expect(normalizeComputeResources({ cpu: 0.25, memoryGiB: 0.75, scratchGiB: 0.25 })).toEqual({ vcpu: 0.25, memoryMib: 768, scratchMib: 256 });

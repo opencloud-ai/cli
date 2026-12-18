@@ -429,6 +429,10 @@ describe("compute protocol authority and compatibility", () => {
       },
     };
     expect(computeLaunchRequestSchema.safeParse(service).success).toBe(true);
+    expect(computeLaunchRequestSchema.safeParse({ ...service, service: { ...service.service, concurrency: null } }).success).toBe(true);
+    expect(computeLaunchRequestSchema.safeParse({ ...service, service: { ...service.service, concurrency: 10_000 } }).success).toBe(true);
+    expect(computeLaunchRequestSchema.safeParse({ ...service, service: { ...service.service, concurrency: 0 } }).success).toBe(false);
+    expect(computeLaunchRequestSchema.safeParse({ ...service, service: { ...service.service, concurrency: 10_001 } }).success).toBe(false);
     expect(computeLaunchRequestSchema.safeParse({ ...service, input: {} }).success).toBe(false);
     expect(computeLaunchRequestSchema.safeParse({ ...service, kind: "worker" }).success).toBe(false);
   });
@@ -1104,6 +1108,11 @@ describe("ingress protocol 1: route intents, route grants and the route table", 
       signature: "s".repeat(86),
     };
     expect(computeRouteGrantSchema.safeParse(grant).success).toBe(true);
+    expect(computeRouteGrantSchema.safeParse({ ...grant, concurrency: null }).success).toBe(true);
+    expect(computeRouteGrantSchema.safeParse({ ...grant, concurrency: 10_000 }).success).toBe(true);
+    expect(computeRouteGrantSchema.safeParse({ ...grant, concurrency: 0 }).success).toBe(false);
+    expect(computeRouteGrantSchema.safeParse({ ...grant, concurrency: 10_001 }).success).toBe(false);
+    expect(() => canonicalComputeSignaturePayload("opencloud.compute.v1.route-grant", binding, { ...grant, concurrency: null })).not.toThrow();
     expect(computeRouteGrantSchema.safeParse({ ...grant, expiresAt: at(121) }).success).toBe(false);
     const { candidate: _candidate, ...unflagged } = grant;
     expect(computeRouteGrantSchema.safeParse(unflagged).success).toBe(false);
@@ -1134,6 +1143,13 @@ describe("ingress protocol 1: route intents, route grants and the route table", 
       ],
     };
     expect(computeRouteTableOperation.output.safeParse(table).success).toBe(true);
+    const unlimitedGrant = { ...grant, concurrency: null };
+    const unlimitedRevision = {
+      ...table.revisions[0]!,
+      concurrency: null,
+      instances: [{ ...table.revisions[0]!.instances[0]!, grant: unlimitedGrant }],
+    };
+    expect(computeRouteTableOperation.output.safeParse({ ...table, revisions: [unlimitedRevision] }).success).toBe(true);
     const retired = { ...table.revisions[0]!, serving: "retired", instances: [table.revisions[0]!.instances[1]!] };
     expect(computeRouteTableOperation.output.safeParse({ ...table, revisions: [retired] }).success).toBe(true);
     const stopped = {
@@ -1400,5 +1416,90 @@ describe("ingress protocol 1: route intents, route grants and the route table", 
         developmentSessionId: null,
       }),
     ).toThrow(/appId/);
+  });
+
+  it("validates image VOLUME paths and resolves ephemeral scratch mounts without nesting inside persistent volumes", async () => {
+    const {
+      COMPUTE_MAX_IMAGE_VOLUMES,
+      normalizeImageVolumePaths,
+      computeImageEphemeralVolumePaths,
+    } = await import("./index.js");
+
+    expect(normalizeImageVolumePaths(undefined)).toEqual({ ok: true, paths: [] });
+    expect(normalizeImageVolumePaths(null)).toEqual({ ok: true, paths: [] });
+    expect(normalizeImageVolumePaths({})).toEqual({ ok: true, paths: [] });
+    expect(
+      normalizeImageVolumePaths({
+        "/var/lib/postgresql/data/": {},
+        "/tmp": {},
+        "/run/": {},
+        "/work": {},
+        "/data/db": {},
+        "/data/configdb": {},
+        "/data": {},
+      }),
+    ).toEqual({
+      ok: true,
+      paths: ["/data", "/run", "/tmp", "/work", "/data/configdb", "/data/db", "/var/lib/postgresql/data"],
+    });
+
+    // Rejects invalid shapes, malformed OCI volume values, reserved roots, subpaths under /tmp|/run|/work, traversal, and excessive counts.
+    expect(normalizeImageVolumePaths(["/data"]).ok).toBe(false);
+    for (const badValue of ["invalid", 123, true, null, [], { extra: 1 }]) {
+      expect(normalizeImageVolumePaths({ "/data": badValue }), String(badValue)).toEqual({
+        ok: false,
+        reason: "invalid_value",
+      });
+    }
+    for (const badPath of [
+      "/",
+      "",
+      "data",
+      "/data//sub",
+      "/data/../etc",
+      "/data/./sub",
+      "/etc",
+      "/etc/resolv.conf",
+      "/opencloud",
+      "/opencloud/capability",
+      "/proc",
+      "/sys",
+      "/dev",
+      "/var",
+      "/var/tmp",
+      "/var/run",
+      "/tmp/sub",
+      "/run/postgresql",
+      "/work/inputs",
+      "/work/sub",
+      "/bad space",
+      `/a/${"x".repeat(240)}`,
+    ]) {
+      expect(normalizeImageVolumePaths({ [badPath]: {} }).ok, badPath).toBe(false);
+    }
+
+    const tooMany: Record<string, unknown> = {};
+    for (let i = 0; i <= COMPUTE_MAX_IMAGE_VOLUMES; i++) tooMany[`/vol-${i}`] = {};
+    expect(normalizeImageVolumePaths(tooMany)).toEqual({ ok: false, reason: "too_many_volumes" });
+
+    // Ephemeral resolution skips platform-mounted paths and persistent mounts, keeps sibling/ancestor mounts.
+    expect(
+      computeImageEphemeralVolumePaths(
+        ["/tmp", "/run", "/work", "/data/configdb", "/data/db", "/var/lib/postgresql"],
+        ["/data/db", "/var/lib/postgresql/data"],
+      ),
+    ).toEqual({
+      ok: true,
+      ephemeralPaths: ["/data/configdb", "/var/lib/postgresql"],
+    });
+
+    // Rejects uncovered image VOLUME nested strictly inside a persistent volume mount.
+    expect(
+      computeImageEphemeralVolumePaths(["/var/lib/postgresql/data/pg_wal"], ["/var/lib/postgresql/data"]),
+    ).toEqual({
+      ok: false,
+      conflictingPath: "/var/lib/postgresql/data/pg_wal",
+      persistentPath: "/var/lib/postgresql/data",
+    });
   });
 });

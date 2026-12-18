@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  COMPUTE_MAX_SERVICE_CONCURRENCY,
   computeApplicationPathSchema,
   computeBoundedJsonSchema,
   computeCommandSchema,
@@ -17,6 +18,7 @@ import {
   computePrivatePortSchema,
   computeProbeSchema,
   computeResourceAllocationSchema,
+  computeServiceConcurrencySchema,
   computeStopGraceSecondsSchema,
   computeStopSignalSchema,
   computeTimestampSchema,
@@ -72,7 +74,7 @@ const scalingRuleTimingFields = {
 export const containerScalingRuleSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("open_requests"),
-    threshold: z.number().int().min(1).max(100),
+    threshold: z.number().int().min(1).max(COMPUTE_MAX_SERVICE_CONCURRENCY),
     ...scalingRuleTimingFields,
   }).strict(),
   z.object({
@@ -286,7 +288,7 @@ function validateUniqueScalingRules(
 }
 export const containerServicePolicySchema = z.object({
   port: z.number().int().min(1024).max(65_535).default(8080),
-  concurrency: z.number().int().min(1).max(100).default(20),
+  concurrency: computeServiceConcurrencySchema.default(null),
   requestTimeoutSeconds: z.number().int().min(1).max(3_600).default(60),
   drainTimeoutSeconds: z.number().int().min(0).max(300).default(30),
   scaling: z.object({
@@ -344,7 +346,7 @@ const scalingRuleTimingOutputFields = {
   stepSize: z.number().int().min(1).max(5),
 };
 const containerScalingRuleOutputSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("open_requests"), threshold: z.number().int().min(1).max(100), ...scalingRuleTimingOutputFields }).strict(),
+  z.object({ type: z.literal("open_requests"), threshold: z.number().int().min(1).max(COMPUTE_MAX_SERVICE_CONCURRENCY), ...scalingRuleTimingOutputFields }).strict(),
   z.object({ type: z.literal("cpu"), thresholdPercent: z.number().int().min(10).max(95), ...scalingRuleTimingOutputFields }).strict(),
   z.object({ type: z.literal("memory"), thresholdPercent: z.number().int().min(20).max(95), ...scalingRuleTimingOutputFields }).strict(),
   z.object({ type: z.literal("queue_backlog"), queue: computeNameSchema, threshold: z.number().int().min(1).max(100_000), ...scalingRuleTimingOutputFields }).strict(),

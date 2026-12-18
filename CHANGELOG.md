@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.30.0
+
+- Unlimited container service request concurrency by default:
+  - Updated vendored `@opencloud/compute-protocol` and `@opencloud/contracts`
+    snapshots (`containers.ts`, `compute-protocol/src/index.ts`, and
+    `tar-volume-scanner.ts`) so `service.concurrency` is nullable and defaults
+    to `null` (unlimited per instance, bounded by host limits), explicit
+    numeric `service.concurrency` allows `1`–`10000`, and `open_requests`
+    scaling rule `threshold` allows `1`–`10000`.
+  - `opencloud containers list|get` and `opencloud app dev containers list|get`
+    accept service workloads with `limits.service.concurrency: null` or values
+    up to `10000`, and `opencloud validate|deploy|app dev start|sync` preserve
+    the `null` default instead of materializing `20`.
+
 ## 3.29.0
 
 - Tracked platform issue submission, status polling, and resolution notifications:

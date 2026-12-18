@@ -76,6 +76,28 @@ const workload = isDev => ({ name: "worker", kind: "worker", revisionId, ...envi
   futurePlatformField: "stripped-by-contract",
   state: "running", generation: 3, paused: false, pauseReason: null, replicaOverride: null,
   counts: { desired: 1, starting: 0, ready: 0, running: 1, draining: 0, failed: 0 }, instances: [], error: null, usage, observedAt: now });
+const serviceWorkload = isDev => ({ name: "web", kind: "service", revisionId, ...environment(isDev), imageDigest: `registry.test/image@sha256:${"a".repeat(64)}`,
+  resources: { cpu: 1, memoryGiB: 1, scratchGiB: 1 },
+  limits: {
+    kind: "service",
+    startupTimeoutSeconds: 120,
+    service: {
+      port: 8080,
+      concurrency: null,
+      requestTimeoutSeconds: 60,
+      drainTimeoutSeconds: 30,
+      scaling: {
+        minInstances: 1,
+        maxInstances: 3,
+        rules: [{ type: "open_requests", threshold: 500, scaleUpForSeconds: 60, scaleDownCooldownSeconds: 300, stepSize: 1 }],
+      },
+      startupProbe: { path: "/health", timeoutSeconds: 2 },
+      readinessProbe: { path: "/health", timeoutSeconds: 2 },
+    },
+  },
+  hourlyEstimate: null,
+  state: "ready", generation: 1, paused: false, pauseReason: null, replicaOverride: null,
+  counts: { desired: 1, starting: 0, ready: 1, running: 1, draining: 0, failed: 0 }, instances: [], error: null, usage, observedAt: now });
 const volumeId = "10000000-0000-4000-8000-000000000006";
 const buildId = "10000000-0000-4000-8000-000000000007";
 const tokenId = "10000000-0000-4000-8000-000000000008";
@@ -214,7 +236,8 @@ const server = createServer(async (request, response) => {
       // A control change commits at once: the receipt names the next generation, no operation.
       : { workloadName: "worker", generation: 4, acceptedAt: now };
     if (dropNext) { dropNext = false; response.destroy(); return; }
-  } else if (url.pathname.endsWith("/containers")) value = { workloads: [workload(isDev)], nextCursor: "opaque+/=", observedAt: now };
+  } else if (url.pathname.endsWith("/containers")) value = { workloads: [workload(isDev), serviceWorkload(isDev)], nextCursor: "opaque+/=", observedAt: now };
+  else if (url.pathname.endsWith("/containers/web")) value = serviceWorkload(isDev);
   else if (url.pathname.endsWith("/container-executions")) value = { executions: [execution(isDev)], nextCursor: null, observedAt: now };
   else if (url.pathname.endsWith(`/container-executions/${failedExecutionId}`)) value = failedExecution(isDev);
   else if (url.pathname.includes("/container-executions/")) value = executionAnswer ?? execution(isDev);
@@ -265,9 +288,15 @@ try {
     const prefix = isDev ? ["app", "dev", "containers"] : ["containers"];
     const scope = isDev ? directory : appId;
     const route = `/v1/apps/${appId}${isDev ? `/dev-sessions/${sessionId}` : ""}`;
-    assert.equal((await run([...prefix, "list", scope, "--kind", "worker", "--limit", "2"])).workloads[0].developmentSessionId, isDev ? sessionId : null);
+    const listed = await run([...prefix, "list", scope, "--kind", "worker", "--limit", "2"]);
+    assert.equal(listed.workloads[0].developmentSessionId, isDev ? sessionId : null);
+    assert.equal(listed.workloads[1].limits.service.concurrency, null);
+    assert.equal(listed.workloads[1].limits.service.scaling.rules[0].threshold, 500);
     assert.equal(requests.at(-1).path, `${route}/containers`);
     assert.equal((await run([...prefix, "get", scope, "worker"])).usage.quantities.vcpuSeconds, "9007199254740993");
+    const web = await run([...prefix, "get", scope, "web"]);
+    assert.equal(web.limits.service.concurrency, null);
+    assert.equal(web.limits.service.scaling.rules[0].threshold, 500);
     const key = `compute-run-${isDev}`;
     const args = [...prefix, "run", scope, "job", "--input", '{"private":"input-payload"}', "--input-file", revisionId, "--idempotency-key", key];
     const before = requests.length;
