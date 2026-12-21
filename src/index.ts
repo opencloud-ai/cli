@@ -51,7 +51,6 @@ import {
 import {
   buildBundle,
   cliBundleWarnings,
-  OPEN_CLOUD_E2E_TEST_PATH,
   serializeBundleManifest,
 } from "./bundle.js";
 import { CredentialStore } from "./credential-store.js";
@@ -208,7 +207,7 @@ import {
 } from "./platform-issues.js";
 import { asksForVersion } from "./version-request.js";
 
-const CLI_VERSION = "3.30.0";
+const CLI_VERSION = "3.31.0";
 setCliVersion(CLI_VERSION);
 
 const program = new Command()
@@ -4828,8 +4827,6 @@ dev
         safeScope: { appId: state.appId, sessionId: state.sessionId },
         safeRequest: {
           action: "verify",
-          requireInteractionContract: true,
-          requireExternalE2eSpec: true,
           parallelism: parallelism ?? null,
         },
         explicitIdempotencyKey: options.idempotencyKey,
@@ -4953,8 +4950,6 @@ dev
             appId: state.appId,
             sessionId: state.sessionId,
             body: {
-              requireInteractionContract: true,
-              requireExternalE2eSpec: true,
               ...(parallelism === undefined ? {} : { parallelism }),
             },
           }, { timeoutMs });
@@ -5010,11 +5005,6 @@ dev
     await withDevWorkflowLock(sourceRoot, async () => {
     const localState = await readDevState(sourceRoot);
     const bundle = await localBundle(sourceRoot);
-    if (!bundle.e2eTest) {
-      throw callerFailure(new Error(
-        `${OPEN_CLOUD_E2E_TEST_PATH} is required before promotion. Add the external E2E specification, sync, exercise every Function through its intended path (including enqueueing queue consumers), and verify the exact revision.`,
-      ));
-    }
     if (localState && bundle.manifest.appId !== localState.appId) {
       throw callerFailure(new Error("The app manifest no longer matches .opencloud/dev.json"));
     }
@@ -6348,7 +6338,6 @@ program
     }
     await mkdir(path.join(root, "frontend"), { recursive: true });
     await mkdir(path.join(root, "migrations"), { recursive: true });
-    await mkdir(path.join(root, "tests"), { recursive: true });
     await writeFile(
       path.join(root, "frontend", "index.html"),
       `<!doctype html>
@@ -6401,31 +6390,6 @@ program
         health: { path: "/" },
         secrets: {},
       }),
-      { flag: "wx" },
-    );
-    await writeFile(
-      path.join(root, ...OPEN_CLOUD_E2E_TEST_PATH.split("/")),
-      `import { test, expect } from "@opencloud/test";
-
-test("REQ-001 replace this with the app's primary outcome", async ({
-  page,
-  uniqueValue,
-  clickIfVisible,
-}) => {
-  const value = uniqueValue("Primary outcome", 60);
-  const scope = page.getByRole("main");
-  try {
-    await scope
-      .getByRole("button", { name: "Replace this test", exact: true })
-      .click();
-    await expect(scope.getByText(value, { exact: true })).toBeVisible();
-  } finally {
-    await clickIfVisible(
-      page.getByRole("button", { name: "Cancel", exact: true }),
-    );
-  }
-});
-`,
       { flag: "wx" },
     );
     output({ directory: root, manifest: path.join(root, "opencloud.yaml") });

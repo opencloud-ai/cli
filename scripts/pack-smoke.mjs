@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import * as tar from "tar";
@@ -131,6 +131,10 @@ try {
   assert.equal("version" in manifest, false);
   // OpenCloud 3.0 default SDK version.
   assert.equal(manifest.runtime.sdk.version, "2.9.0");
+  await assert.rejects(
+    stat(path.join(consumer, "sample-app", "tests")),
+    { code: "ENOENT" },
+  );
 
   const containerApp = path.join(consumer, "container-app");
   await mkdir(containerApp);

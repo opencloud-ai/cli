@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.31.0
+
+- Optional external E2E browser specs and clean `opencloud init` scaffolding:
+  - `opencloud init` no longer scaffolds a deliberately failing `REQ-001` stub
+    at `tests/opencloud.e2e.js` (or an empty `tests/` directory).
+  - `opencloud app dev verify` no longer sends hard-coded
+    `requireInteractionContract: true` and `requireExternalE2eSpec: true` flags;
+    when `tests/opencloud.e2e.js` is present, development verification runs it
+    automatically. An unfinished `app dev verify` started by CLI `<= 3.30.0`
+    must be rerun with a new `--idempotency-key` (or a fresh dev session)
+    because the journaled request shape changed.
+  - `opencloud app dev promote` no longer refuses promotion locally when
+    `tests/opencloud.e2e.js` is omitted.
+  - Platform compatibility: on platform releases before `opencloud-ai/platform#647`,
+    omitting the flags already makes `tests/opencloud.e2e.js` optional, while a
+    spec that is present still requires `REQ-###` titles and first-screen DOM
+    audits remain hard failures until the platform upgrades.
+
 ## 3.30.0
 
 - Unlimited container service request concurrency by default:
