@@ -12,12 +12,12 @@ offline source bundle, but cannot connect to or deploy through OpenCloud.
 
 ## Install a pinned release
 
-OpenCloud application skills pin an exact CLI release. To install `v3.30.0` in
+OpenCloud application skills pin an exact CLI release. To install `v3.31.0` in
 an isolated task directory:
 
 ```bash
-OPENCLOUD_CLI_VERSION="v3.30.0"
-OPENCLOUD_CLI_PACKAGE="opencloud-cli-3.30.0.tgz"
+OPENCLOUD_CLI_VERSION="v3.31.0"
+OPENCLOUD_CLI_PACKAGE="opencloud-cli-3.31.0.tgz"
 OPENCLOUD_CLI_DIR="$(mktemp -d)"
 
 curl -fsSLo "$OPENCLOUD_CLI_DIR/$OPENCLOUD_CLI_PACKAGE" \
@@ -394,10 +394,12 @@ Ordinary Functions imported from `@opencloud/server` remain dormant
 until `app dev invoke` or a deliberate preview interaction calls them. A
 Function enqueue wakes its declared system consumer in the same isolated
 namespace. Exact-revision verification requires every declared Function to be
-successfully exercised through its intended path and runs the
-immutable `tests/opencloud.e2e.js` specification. The conventional test source
-stays outside `frontend.directory`, is included in the deterministic artifact,
-and must use only the bounded `@opencloud/test` UI fixtures.
+successfully exercised through its intended path and automatically runs
+`tests/opencloud.e2e.js` when present (optional, but strongly recommended for
+persisted data, auth/RLS, Functions, and visitor workflows). When included, the
+conventional test source stays outside `frontend.directory`, is included in the
+deterministic artifact, and must use only the bounded `@opencloud/test` UI
+fixtures.
 
 `app dev promote` is the completion path: it deploys only the verified receipt,
 follows the durable production operation, runs feature-aware production

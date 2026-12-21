@@ -461,7 +461,7 @@ const server = createServer(async (request, response) => {
     if (devVerificationBehavior === "conflict-diagnostics") {
       send(response, 409, {
         code: "BROWSER_DIAGNOSTICS_FAILED",
-        message: "BrowserVerificationError: tests/opencloud.e2e.js is required",
+        message: "BrowserVerificationError: console error on initial render",
       });
       return;
     }
@@ -1384,15 +1384,20 @@ try {
     JSON.parse(platformVerified.stdout).receipt.artifactSha256,
     artifactSha256,
   );
-  assert.equal(
-    requests.filter((request) =>
-      request.url?.endsWith(`/dev-sessions/${sessionId}/verify`),
-    ).length,
-    verifyPostsBeforePlatformBuild + 1,
+  const verifyPosts = requests.filter((request) =>
+    request.url?.endsWith(`/dev-sessions/${sessionId}/verify`),
   );
+  assert.equal(verifyPosts.length, verifyPostsBeforePlatformBuild + 1);
+  const lastVerifyBody = JSON.parse(verifyPosts.at(-1).body);
+  assert.equal("requireInteractionContract" in lastVerifyBody, false);
+  assert.equal("requireExternalE2eSpec" in lastVerifyBody, false);
 
   const promotionJournal = path.join(temporary, "journal-promotion");
   const sourceRoot = await prepareDevSource("promotion-app", promotionJournal);
+  await assert.rejects(
+    readFile(path.join(sourceRoot, "tests", "opencloud.e2e.js")),
+    { code: "ENOENT" },
+  );
   activeDeploymentId = deploymentId;
   finalVerificationDeploymentId = deploymentId;
   activeDevRevisionId = revisionId;
