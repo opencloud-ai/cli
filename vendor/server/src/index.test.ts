@@ -814,7 +814,7 @@ describe("@opencloud/server v2", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("x-request-id")).toBe("req-test");
-    expect(response.headers.get("x-opencloud-sdk-version")).toBe("2.9.0");
+    expect(response.headers.get("x-opencloud-sdk-version")).toBe("2.10.0");
     await expect(response.json()).resolves.toEqual({
       keys: [
         "agentTasks",
@@ -833,6 +833,7 @@ describe("@opencloud/server v2", () => {
         "jobs",
         "log",
         "notifications",
+        "realtime",
         "requestId",
         "secrets",
         "user",
@@ -2772,11 +2773,11 @@ describe("@opencloud/server v2", () => {
 
     const response = await runtime.invoke();
     expect(response.status).toBe(500);
-    expect(response.headers.get("x-opencloud-sdk-version")).toBe("2.9.0");
+    expect(response.headers.get("x-opencloud-sdk-version")).toBe("2.10.0");
     await expect(response.json()).resolves.toMatchObject({
       error: {
         code: "SDK_VERSION_MISMATCH",
-        details: { expected: "2.9.0", received: "0.2.0" },
+        details: { expected: "2.10.0", received: "0.2.0" },
       },
     });
   });

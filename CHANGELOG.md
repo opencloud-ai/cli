@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.32.0
+
+- SDK `2.10.0` default and Realtime / persistent WebSocket manifest support:
+  - Added SDK `2.10.0` to the vendored manifest contract (`vendor/contracts`),
+    updated vendored `@opencloud/js`, `@opencloud/server`, and
+    `@opencloud/compute-protocol` snapshots from `opencloud-ai/platform`
+    `1d06dc8b5`, and set `DEFAULT_SDK_VERSION = "2.10.0"` for `opencloud init`
+    and unpinned manifests (keeping explicit older pins unchanged and
+    `CONTAINER_SDK_VERSION = "2.9.0"` for container upgrade warnings).
+  - Supports schema-3 `realtime: { publicAccess: "none" | "subscribe" }`
+    (requiring SDK `2.10.0+` for `"subscribe"` and normalizing explicit
+    `"none"` away), optional container `permissions.realtime` (normalizing
+    explicit `false` away), container service `websocketIdleTimeoutSeconds`
+    (`15..3600`) and `websocketMaxDurationSeconds` (`60..86400`), Compute
+    ingress protocol v3, and email `replyTo`.
+
 ## 3.31.0
 
 - Optional external E2E browser specs and clean `opencloud init` scaffolding:

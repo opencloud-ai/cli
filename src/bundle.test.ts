@@ -81,10 +81,10 @@ containers:
     const archived = await readArchivedManifest(root, bundle.archive);
     expect(archived.frontend).toEqual({ container: "web" });
     expect(bundle.manifest.containers?.[0]?.name).toBe("web");
-    expect(bundle.manifest.runtime.sdk.version).toBe("2.9.0");
+    expect(bundle.manifest.runtime.sdk.version).toBe("2.10.0");
     expect(bundle.files).toEqual(["opencloud.json"]);
   });
-  it("gives a manifest that pins no SDK the 2.9.0 default and keeps an explicit pin", async () => {
+  it("gives a manifest that pins no SDK the 2.10.0 default and keeps an explicit pin", async () => {
     const plain = await temporaryDirectory();
     await mkdir(path.join(plain, "frontend"));
     await writeFile(path.join(plain, "frontend", "index.html"), "hello");
@@ -112,8 +112,8 @@ ${pin}containers:
     const [plainBundle, containerBundle] = await Promise.all([
       buildBundle(plain), buildBundle(containers, { platformFrontend: true }),
     ]);
-    expect(plainBundle.manifest.runtime.sdk.version).toBe("2.9.0");
-    expect(containerBundle.manifest.runtime.sdk.version).toBe("2.9.0");
+    expect(plainBundle.manifest.runtime.sdk.version).toBe("2.10.0");
+    expect(containerBundle.manifest.runtime.sdk.version).toBe("2.10.0");
     await writeFile(path.join(containers, "opencloud.yaml"), containerManifest("runtime:\n  sdk:\n    version: 2.8.0\n"));
     const pinnedOlder = await buildBundle(containers, { platformFrontend: true });
     expect(pinnedOlder.manifest.runtime.sdk.version).toBe("2.8.0");
@@ -134,6 +134,42 @@ frontend:
   directory: frontend
 `);
     expect((await buildBundle(plain)).manifest.runtime.sdk.version).toBe("2.9.0");
+  });
+
+  it("bundles SDK 2.10.0 manifests with public Realtime subscribe, container permissions.realtime, and WS timeouts", async () => {
+    const root = await temporaryDirectory();
+    await writeFile(path.join(root, "opencloud.yaml"), `
+schemaVersion: 3
+appId: aeea1c71-72a3-4b1d-a32e-213900735091
+runtime:
+  sdk:
+    version: 2.10.0
+realtime:
+  publicAccess: subscribe
+frontend:
+  container: web
+containers:
+  - name: web
+    kind: service
+    image: registry.example/web:latest
+    permissions:
+      realtime: true
+    service:
+      websocketIdleTimeoutSeconds: 300
+      websocketMaxDurationSeconds: 86400
+      startupProbe: { path: /ready }
+      readinessProbe: { path: /ready }
+`);
+    const bundle = await buildBundle(root, { platformFrontend: true });
+    expect(bundle.manifest.runtime.sdk.version).toBe("2.10.0");
+    if (bundle.manifest.schemaVersion !== 3) throw new Error("expected v3 manifest");
+    expect(bundle.manifest.realtime).toEqual({ publicAccess: "subscribe" });
+    expect(bundle.manifest.containers?.[0]?.permissions.realtime).toBe(true);
+    const service = bundle.manifest.containers?.[0];
+    if (service?.kind !== "service") throw new Error("expected service container");
+    expect(service.service.websocketIdleTimeoutSeconds).toBe(300);
+    expect(service.service.websocketMaxDurationSeconds).toBe(86400);
+    expect(cliBundleWarnings(bundle)).toEqual([]);
   });
 
   it("omits empty directories so file-only draft reconstruction is byte-identical", async () => {
@@ -357,10 +393,10 @@ functions:
 
     const first = await buildBundle(root);
     expect(first.manifest.migrations[0]?.sha256).toMatch(/^[a-f0-9]{64}$/);
-    // CLI 3.26's OpenCloud 3.0 default.
+    // CLI 3.32's OpenCloud 3.0 default.
     expect(first.manifest.runtime).toEqual({
       sdk: {
-        version: "2.9.0",
+        version: "2.10.0",
       },
     });
     expect(first.files).toEqual([
@@ -688,7 +724,7 @@ ${callingUserEvents}`;
 
     const bundle = await buildBundle(root);
     const archived = await readArchivedManifest(root, bundle.archive);
-    expect(bundle.manifest.runtime.sdk.version).toBe("2.9.0");
+    expect(bundle.manifest.runtime.sdk.version).toBe("2.10.0");
     expect(bundle.manifest.integrations).toEqual({
       crm: {
         provider: "custom",

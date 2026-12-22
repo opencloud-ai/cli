@@ -10,12 +10,52 @@ export const computeSha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
 export const computeIntegerSchema = z.string().regex(/^(0|[1-9][0-9]{0,29})$/);
 export const computeTimestampSchema = z.iso.datetime({ offset: true });
 export const computeKindSchema = z.enum(["job", "service", "worker"]);
-/** The current ingress protocol (see COMPUTE_INGRESS_HEADERS). */
+/** Legacy ingress protocol 1 (numeric concurrency 1..1,000 only). */
 export const COMPUTE_INGRESS_PROTOCOL = 1 as const;
+/** Ingress protocol 2 adds nullable and expanded (1..10,000) per-instance concurrency in route tables and route grants. */
+export const COMPUTE_INGRESS_PROTOCOL_V2 = 2 as const;
+/** Ingress protocol 3 adds WebSocket-specific idle timeout and up-to-24h max duration in signed route intents. */
+export const COMPUTE_INGRESS_PROTOCOL_V3 = 3 as const;
+/** Ingress protocol versions spoken by current gateways, workers, and Control. */
+export const COMPUTE_SUPPORTED_INGRESS_PROTOCOLS = Object.freeze([
+  COMPUTE_INGRESS_PROTOCOL,
+  COMPUTE_INGRESS_PROTOCOL_V2,
+  COMPUTE_INGRESS_PROTOCOL_V3,
+] as const);
 export const computeIngressProtocolSchema = z.number().int().min(1).max(1_000);
 /** Maximum explicit per-instance HTTP request concurrency (`null` means unlimited, bounded by the host). */
 export const COMPUTE_MAX_SERVICE_CONCURRENCY = 10_000 as const;
+/** Maximum per-instance concurrency accepted by older workers before `capabilities.unlimitedServiceConcurrency`. */
+export const COMPUTE_LEGACY_MAX_LAUNCH_CONCURRENCY = 100 as const;
+/** Maximum per-instance concurrency accepted by ingress protocol 1 gateways and workers. */
+export const COMPUTE_LEGACY_MAX_INGRESS_CONCURRENCY = 1_000 as const;
 export const computeServiceConcurrencySchema = z.number().int().min(1).max(COMPUTE_MAX_SERVICE_CONCURRENCY).nullable();
+/** True for concurrency values older workers accept on launch (1..100). */
+export function isLegacyLaunchConcurrency(concurrency: number | null): boolean {
+  return concurrency !== null && concurrency >= 1 && concurrency <= COMPUTE_LEGACY_MAX_LAUNCH_CONCURRENCY;
+}
+/** True for concurrency values ingress protocol 1 gateways and workers accept (1..1,000). */
+export function isLegacyIngressConcurrency(concurrency: number | null): boolean {
+  return concurrency !== null && concurrency >= 1 && concurrency <= COMPUTE_LEGACY_MAX_INGRESS_CONCURRENCY;
+}
+/** Minimum ingress protocol version required for a revision or route grant carrying `concurrency`. */
+export function requiredIngressProtocolForConcurrency(concurrency: number | null): 1 | 2 {
+  return isLegacyIngressConcurrency(concurrency) ? COMPUTE_INGRESS_PROTOCOL : COMPUTE_INGRESS_PROTOCOL_V2;
+}
+/** Highest ingress protocol shared by gateway and copy that satisfies `concurrency` and `minimumProtocol`, or null if incompatible. */
+export function negotiatedCopyIngressProtocol(
+  copyProtocols: readonly number[],
+  concurrency: number | null,
+  gatewayProtocols: readonly number[] = COMPUTE_SUPPORTED_INGRESS_PROTOCOLS,
+  minimumProtocol = 1,
+): number | null {
+  const minimum = Math.max(requiredIngressProtocolForConcurrency(concurrency), minimumProtocol);
+  let best: number | null = null;
+  for (const version of gatewayProtocols) {
+    if (version >= minimum && copyProtocols.includes(version) && (best === null || version > best)) best = version;
+  }
+  return best;
+}
 export const computeEnvironmentSchema = z.enum(["production", "development"]);
 /**
  * Container sizes come in quarter steps (capacity PRD R6): 0.25–8 vCPU and
@@ -1428,6 +1468,10 @@ export const computeWorkerHelloSchema = z
         /** Advertised by workers that cover validated OCI image `VOLUME` targets safely
          * without anonymous Docker volumes. */
         imageVolumes: z.boolean().optional(),
+        /** Advertised by workers that accept nullable and expanded (1..10,000) service concurrency. */
+        unlimitedServiceConcurrency: z.boolean().optional(),
+        /** Advertised by workers that support `/_opencloud/containers/publish-realtime`. */
+        realtimePublish: z.boolean().optional(),
       })
       .strict(),
     capacity: z
@@ -1690,10 +1734,12 @@ export const computeCallerContextSchema = z.discriminatedUnion("kind", [
 
 /**
  * Ingress protocol versions. A worker lists the versions it serves in `hello`
- * (`capabilities.ingressProtocols`); the gateway names the one it speaks on
- * every proxied request and routes only to hosts that list it. A worker
- * refuses any other with COMPUTE_PROTOCOL_UNSUPPORTED. Version 1: Control-signed
- * route intents, per-instance route grants and worker-side concurrency.
+ * (`capabilities.ingressProtocols`); the gateway names the negotiated version
+ * on every proxied request and routes only to hosts that list a compatible
+ * version. A worker refuses any other with COMPUTE_PROTOCOL_UNSUPPORTED.
+ * Version 1: Control-signed route intents, per-instance route grants and
+ * numeric worker-side concurrency (1..1,000). Version 2: adds nullable
+ * (unlimited) and expanded (1..10,000) per-instance concurrency.
  */
 export const COMPUTE_INGRESS_HEADERS = Object.freeze({
   protocol: "x-opencloud-compute-ingress",
@@ -1722,35 +1768,55 @@ const computeGenerationSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTE
  * caller's retained authority, or a health check's operation), which it
  * rechecks for long-lived streams; the gateway and worker never interpret it.
  */
-export const computeRouteIntentSchema = z
+const computeRouteIntentBaseFields = {
+  purpose: z.literal("opencloud.compute.v1.route"),
+  appId: computeIdSchema,
+  environment: computeEnvironmentSchema,
+  developmentSessionId: computeIdSchema.nullable(),
+  revisionId: computeIdSchema,
+  sourceId: computeIdSchema,
+  workloadName: computeNameSchema,
+  routeGeneration: computeGenerationSchema,
+  /** Health checks may reach a deploy's candidate copies; ordinary requests never. */
+  candidate: z.boolean(),
+  method: computeMethodSchema,
+  uri: computeAppUriSchema,
+  caller: computeCallerContextSchema,
+  forwardAuthorization: z.boolean(),
+  authority: z.record(z.string(), z.unknown()),
+  nonce: computeIdSchema,
+  issuedAt: computeTimestampSchema,
+  requestDeadline: computeTimestampSchema,
+  expiresAt: computeTimestampSchema,
+};
+const computeRouteIntentV1Schema = z
   .object({
-    purpose: z.literal("opencloud.compute.v1.route"),
+    ...computeRouteIntentBaseFields,
     ingressProtocol: z.literal(COMPUTE_INGRESS_PROTOCOL),
-    appId: computeIdSchema,
-    environment: computeEnvironmentSchema,
-    developmentSessionId: computeIdSchema.nullable(),
-    revisionId: computeIdSchema,
-    sourceId: computeIdSchema,
-    workloadName: computeNameSchema,
-    routeGeneration: computeGenerationSchema,
-    /** Health checks may reach a deploy's candidate copies; ordinary requests never. */
-    candidate: z.boolean(),
-    method: computeMethodSchema,
-    uri: computeAppUriSchema,
-    caller: computeCallerContextSchema,
-    forwardAuthorization: z.boolean(),
-    authority: z.record(z.string(), z.unknown()),
-    nonce: computeIdSchema,
-    issuedAt: computeTimestampSchema,
-    requestDeadline: computeTimestampSchema,
-    expiresAt: computeTimestampSchema,
   })
-  .strict()
+  .strict();
+const computeRouteIntentV3Schema = z
+  .object({
+    ...computeRouteIntentBaseFields,
+    ingressProtocol: z.literal(COMPUTE_INGRESS_PROTOCOL_V3),
+    websocket: z.boolean(),
+    websocketIdleTimeoutMs: z.number().int().min(15_000).max(3_600_000).optional(),
+  })
+  .strict();
+export const computeRouteIntentSchema = z
+  .discriminatedUnion("ingressProtocol", [
+    computeRouteIntentV1Schema,
+    computeRouteIntentV3Schema,
+  ])
   .superRefine((intent, context) => {
     const issued = Date.parse(intent.issuedAt),
       admission = Date.parse(intent.expiresAt) - issued,
       request = Date.parse(intent.requestDeadline) - issued;
-    if (admission <= 0 || admission > 60_000 || request < admission || request > 3_600_000)
+    const maxRequestMs =
+      intent.ingressProtocol === COMPUTE_INGRESS_PROTOCOL_V3 && intent.websocket
+        ? 86_400_000
+        : 3_600_000;
+    if (admission <= 0 || admission > 60_000 || request < admission || request > maxRequestMs)
       context.addIssue({ code: "custom", path: ["expiresAt"], message: "Route intent deadlines are out of bounds" });
   });
 export type ComputeRouteIntent = z.infer<typeof computeRouteIntentSchema>;
@@ -1881,7 +1947,7 @@ export function computeRouteDecision(
   table: Pick<ComputeRouteTable, "generatedAt">,
   revision: ComputeRouteRevision | undefined,
   intent: ComputeRouteIntent,
-  protocol: number = COMPUTE_INGRESS_PROTOCOL,
+  protocol: number | readonly number[] = COMPUTE_SUPPORTED_INGRESS_PROTOCOLS,
 ): ComputeRouteDecision {
   const current = Date.parse(table.generatedAt) >= Date.parse(intent.issuedAt);
   if (!revision)
@@ -1899,10 +1965,12 @@ export function computeRouteDecision(
   if (revision.serving === "retired" || (revision.serving === "candidate" && !intent.candidate))
     return { kind: "refuse", code: "COMPUTE_REVISION_UNAVAILABLE" };
   if (revision.paused && !intent.candidate) return { kind: "refuse", code: "COMPUTE_SERVICE_UNAVAILABLE" };
+  const supported = Array.isArray(protocol) ? protocol : [protocol];
   const copies = revision.instances.filter(
     (copy) =>
       copy.state === "ready" &&
-      copy.ingressProtocols.includes(protocol) &&
+      negotiatedCopyIngressProtocol(copy.ingressProtocols, revision.concurrency, supported) !== null &&
+      negotiatedCopyIngressProtocol(copy.ingressProtocols, copy.grant.concurrency, supported) !== null &&
       copy.grant.binding.revisionId === revision.revisionId &&
       (!copy.grant.candidate || intent.candidate),
   );

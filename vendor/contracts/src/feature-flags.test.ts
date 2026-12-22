@@ -14,11 +14,23 @@ import {
 import { platformAdminOperations } from "./platform-admin.js";
 
 describe("platform feature flags", () => {
-  it("turns ChatGPT and Claude sign-in on by default", () => {
-    expect(platformFeatureFlagKeys).toEqual(["chatgpt-sign-in", "claude-sign-in", "container-compute"]);
-    for (const key of ["chatgpt-sign-in", "claude-sign-in"] as const) {
+  it("turns ChatGPT sign-in and sandbox ChatGPT chat on by default, and retired Claude sign-in plus other flags off", () => {
+    expect(platformFeatureFlagKeys).toEqual(["chatgpt-sign-in", "claude-sign-in", "container-compute", "container-image-builds", "container-app-network", "container-rolling-deploys", "container-volume-backups", "container-scaling-rules", "workspace-ai-topups", "workspace-ai-autoreload", "workspace-pro-price-migration", "agent-sandbox", "agent-sandbox-chatgpt-chat", "workspace-assistant", "agent-workbench-trace", "workspace-audit-log", "mobile-app", "object-storage-s3", "google-ads-integration", "chat-extensions", "chat-extensions-cloudflare-browser", "realtime-dev-preview"]);
+    for (const key of ["chatgpt-sign-in", "agent-sandbox-chatgpt-chat"] as const) {
       expect(platformFeatureFlags[key].defaultEnabled).toBe(true);
       expect(resolvePlatformFeatureFlag(key, {})).toEqual({ enabled: true, source: "default" });
+    }
+    for (const key of ["claude-sign-in", "container-compute", "container-image-builds", "container-app-network", "container-rolling-deploys", "container-volume-backups", "container-scaling-rules", "agent-sandbox", "workspace-assistant", "agent-workbench-trace", "workspace-audit-log", "mobile-app", "object-storage-s3", "google-ads-integration", "chat-extensions", "chat-extensions-cloudflare-browser", "realtime-dev-preview"] as const) {
+      expect(platformFeatureFlags[key].defaultEnabled).toBe(false);
+      expect(resolvePlatformFeatureFlag(key, {})).toEqual({ enabled: false, source: "default" });
+    }
+  });
+
+  it("keeps workspace AI top-ups and the Pro price move off until an administrator turns them on", () => {
+    for (const key of ["workspace-ai-topups", "workspace-ai-autoreload", "workspace-pro-price-migration"] as const) {
+      expect(platformFeatureFlags[key].defaultEnabled).toBe(false);
+      expect(resolvePlatformFeatureFlag(key, {})).toEqual({ enabled: false, source: "default" });
+      expect(resolvePlatformFeatureFlag(key, { installation: true })).toEqual({ enabled: true, source: "installation" });
     }
   });
 
@@ -34,6 +46,25 @@ describe("platform feature flags", () => {
       "chatgpt-sign-in": true,
       "claude-sign-in": false,
       "container-compute": false,
+      "container-image-builds": false,
+      "container-app-network": false,
+      "container-rolling-deploys": false,
+      "container-volume-backups": false,
+      "container-scaling-rules": false,
+      "workspace-ai-topups": false,
+      "workspace-ai-autoreload": false,
+      "workspace-pro-price-migration": false,
+      "agent-sandbox": false,
+      "agent-sandbox-chatgpt-chat": true,
+      "workspace-assistant": false,
+      "agent-workbench-trace": false,
+      "workspace-audit-log": false,
+      "mobile-app": false,
+      "object-storage-s3": false,
+      "google-ads-integration": false,
+      "chat-extensions": false,
+      "chat-extensions-cloudflare-browser": false,
+      "realtime-dev-preview": false,
     });
   });
 
@@ -44,6 +75,10 @@ describe("platform feature flags", () => {
     expect(input.safeParse({ flagKey: "chatgpt-sign-in", scope: "installation", enabled: null }).success).toBe(true);
     expect(input.safeParse({ flagKey: "chatgpt-sign-in", scope: "user", user: "ann@example.test", enabled: true }).success).toBe(true);
     expect(input.safeParse({ flagKey: "chatgpt-sign-in", scope: "organisation", organisationId, enabled: true }).success).toBe(true);
+    expect(input.safeParse({ flagKey: "agent-workbench-trace", scope: "user", user: "ann@example.test", enabled: true }).success).toBe(true);
+    expect(input.safeParse({ flagKey: "workspace-audit-log", scope: "organisation", organisationId, enabled: true }).success).toBe(true);
+    expect(input.safeParse({ flagKey: "chat-extensions", scope: "organisation", organisationId, enabled: true }).success).toBe(true);
+    expect(input.safeParse({ flagKey: "chat-extensions-cloudflare-browser", scope: "organisation", organisationId, enabled: true }).success).toBe(true);
     for (const invalid of [
       { flagKey: "chatgpt-sign-in", scope: "installation", user: "ann@example.test", enabled: true },
       { flagKey: "chatgpt-sign-in", scope: "user", enabled: true },

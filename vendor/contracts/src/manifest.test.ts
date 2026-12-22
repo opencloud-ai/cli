@@ -131,7 +131,7 @@ describe("OpenCloud manifest", () => {
           ...valid,
           runtime: { sdk: { version } },
         }),
-      ).toThrow(/installed SDK version: 2\.0\.0, 2\.1\.0, 2\.2\.0, 2\.3\.0, 2\.4\.0, 2\.5\.0, 2\.6\.0, 2\.7\.0, 2\.8\.0, or 2\.9\.0/);
+      ).toThrow(/installed SDK version: 2\.0\.0, 2\.1\.0, 2\.2\.0, 2\.3\.0, 2\.4\.0, 2\.5\.0, 2\.6\.0, 2\.7\.0, 2\.8\.0, 2\.9\.0, or 2\.10\.0/);
     }
   });
 
@@ -1188,6 +1188,31 @@ describe("OpenCloud manifest", () => {
     });
     expect(manifest.email?.addresses).toHaveLength(2);
     expect(manifest.email?.addresses[0]?.function).toBe("receive-support");
+  });
+
+  it("accepts optional email address replyTo and rejects invalid addresses", () => {
+    const manifest = parseManifest({
+      ...valid,
+      email: {
+        addresses: [
+          {
+            name: "hello",
+            displayName: "Qtinerary",
+            replyTo: "  hello@qtinerary.com  ",
+          },
+        ],
+      },
+    });
+    expect(manifest.email?.addresses[0]?.replyTo).toBe("hello@qtinerary.com");
+
+    expect(() =>
+      parseManifest({
+        ...valid,
+        email: {
+          addresses: [{ name: "hello", replyTo: "not-an-email" }],
+        },
+      }),
+    ).toThrow();
   });
 
   it("rejects duplicate email aliases and unknown inbound handlers", () => {

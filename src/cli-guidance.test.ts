@@ -210,12 +210,12 @@ describe("validate", spawning, () => {
     expect(summary.routes).toEqual([
       { id: "render", path: "/render", container: "renderer", access: "inherit", methods: ["POST"] },
     ]);
-    // init pins SDK 2.9.0, so containers added to it need no SDK upgrade warning.
+    // init pins SDK 2.10.0, so containers added to it need no SDK upgrade warning.
     expect(summary.warnings).toEqual([]);
 
     // A manifest that pins an older SDK still gets the upgrade warning.
     const manifestPath = path.join(directory, "opencloud.yaml");
-    await writeFile(manifestPath, (await readFile(manifestPath, "utf8")).replace("version: 2.9.0", "version: 2.3.0"));
+    await writeFile(manifestPath, (await readFile(manifestPath, "utf8")).replace("version: 2.10.0", "version: 2.3.0"));
     const older = await run(["validate", directory], context);
     expect(older.status, older.stderr).toBe(0);
     expect(JSON.parse(older.stdout).warnings).toContainEqual({

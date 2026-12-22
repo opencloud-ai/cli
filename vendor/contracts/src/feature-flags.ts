@@ -17,6 +17,31 @@ export const platformFeatureFlags = {
     description: "Allow configured accounts to use container jobs, HTTP services and workers. Payer consent, funded capacity and runtime readiness are still required.",
     defaultEnabled: false,
   },
+  "container-image-builds": {
+    label: "Container image builds",
+    description: "Allow eligible workspaces to host private container images and run ephemeral microVM Dockerfile builds.",
+    defaultEnabled: false,
+  },
+  "container-app-network": {
+    label: "Container private app networks",
+    description: "Allow an app's containers in the same environment to connect privately by name on declared ports, with scoped internal DNS, database probes, start ordering, and custom stop grace.",
+    defaultEnabled: false,
+  },
+  "container-rolling-deploys": {
+    label: "Container rolling deployments",
+    description: "Allow opt-in rolling deployments that keep unchanged container workloads (including databases on persistent volumes) running across deploys.",
+    defaultEnabled: false,
+  },
+  "container-volume-backups": {
+    label: "Container volume backups",
+    description: "Allow live consistent persistent-volume snapshots stored off the compute host and restorable onto the same or a fresh host.",
+    defaultEnabled: false,
+  },
+  "container-scaling-rules": {
+    label: "Container declarative scaling rules",
+    description: "Allow services and stateless workers to declare bounded scaling rules driven by live open requests, CPU, memory, queue backlog, or declared custom metrics.",
+    defaultEnabled: false,
+  },
   "chatgpt-sign-in": {
     label: "ChatGPT sign-in",
     description:
@@ -26,15 +51,101 @@ export const platformFeatureFlags = {
   "claude-sign-in": {
     label: "Claude sign-in",
     description:
-      "Offer Sign in with Claude (a Claude plan, with a pasted code) when someone connects an AI provider. Anthropic API keys and existing sign-ins are unaffected.",
+      "Retired — Claude sign-in in Managed Agent has been replaced by Personal Agent Sandboxes and Anthropic API keys.",
+    defaultEnabled: false,
+  },
+  "workspace-ai-topups": {
+    label: "Workspace AI top-ups",
+    description:
+      "Let workspace admins buy prepaid Workspace AI credit packs via one-time Stripe Checkout. Off-session auto-reload is gated separately by workspace-ai-autoreload. Starter and plan credit work either way.",
+    defaultEnabled: false,
+  },
+  "workspace-ai-autoreload": {
+    label: "Workspace AI auto-reload",
+    description:
+      "Let workspace admins save a card at top-up checkout and configure automatic off-session Workspace AI reloads. Requires workspace-ai-topups to also be enabled.",
+    defaultEnabled: false,
+  },
+  "workspace-pro-price-migration": {
+    label: "Move existing subscribers to Pro ($9)",
+    description:
+      "Set for everyone to move existing paid subscriptions ($10/person, $19 or $20) to Pro ($9/month) at each one's next renewal, with extra usage off. Each subscription moves once and is audited.",
+    defaultEnabled: false,
+  },
+  "agent-sandbox": {
+    label: "Agent sandbox",
+    description:
+      "Offer a personal Docker agent sandbox with unmodified Claude Code, Codex, and Antigravity CLIs so people can sign in directly with their own subscriptions.",
+    defaultEnabled: false,
+  },
+  "agent-sandbox-chatgpt-chat": {
+    label: "Agent sandbox ChatGPT chat",
+    description:
+      "Offer structured chat mode for Codex (ChatGPT) inside personal agent sandboxes. When turned off, Codex falls back to terminal-only mode.",
     defaultEnabled: true,
+  },
+  "workspace-assistant": {
+    label: "Workspace Assistant",
+    description:
+      "Show the free workspace Assistant side panel for surfacing workspace issues, answering setup questions, proposing one-click setting cards, and delegating work to Agent or sandboxes.",
+    defaultEnabled: false,
+  },
+  "agent-workbench-trace": {
+    label: "Agent workbench trace",
+    description:
+      "Show the Trace tab and full trace link in the app Agent workbench sidebar for inspecting raw run traces.",
+    defaultEnabled: false,
+  },
+  "workspace-audit-log": {
+    label: "Workspace audit log",
+    description:
+      "Enable workspace audit log history and CSV export for specific workspaces, people, or everyone regardless of plan.",
+    defaultEnabled: false,
+  },
+  "mobile-app": {
+    label: "Mobile app sign-in",
+    description:
+      "Let people sign in to the OpenCloud iPhone and Android apps. Read only from the person's and everyone settings. Turning it off refuses new sign-ins and token refreshes and stops existing app logins at once.",
+    defaultEnabled: false,
+  },
+  "object-storage-s3": {
+    label: "Object storage",
+    description:
+      "Allow Pro and Enterprise workspaces to enable and write to app object storage. Turning it off refuses new writes immediately while existing objects remain readable.",
+    defaultEnabled: false,
+  },
+  "google-ads-integration": {
+    label: "Google Ads integration",
+    description:
+      "Allow connecting Google Ads (adwords OAuth scope) and running live Google Ads reports. Off by default while Google OAuth verification covers Workspace, Analytics, and Search Console only.",
+    defaultEnabled: false,
+  },
+  "chat-extensions": {
+    label: "Chat extensions",
+    description:
+      "Enable Chat extensions: a live interactive Browser per chat (sleeps when unused and wakes with saved logins and tabs) and workspace-installed packages managed in Integrations beside Agent chats.",
+    defaultEnabled: false,
+  },
+  "chat-extensions-cloudflare-browser": {
+    label: "Cloudflare Browser Run",
+    description:
+      "Allow selecting Cloudflare Browser Run as a cloud Browser engine inside Chat extensions (requires chat-extensions and host Cloudflare Browser Run credentials).",
+    defaultEnabled: false,
+  },
+  "realtime-dev-preview": {
+    label: "Realtime in development previews",
+    description:
+      "Allow apps using SDK 2.10.0 or later to use Realtime inside isolated development preview sessions.",
+    defaultEnabled: false,
   },
 } as const satisfies Record<
   string,
   { label: string; description: string; defaultEnabled: boolean }
 >;
 
-export const platformFeatureFlagKeySchema = z.enum(["chatgpt-sign-in", "claude-sign-in", "container-compute"]);
+export const platformFeatureFlagKeySchema = z.enum([
+  "chatgpt-sign-in", "claude-sign-in", "container-compute", "container-image-builds", "container-app-network", "container-rolling-deploys", "container-volume-backups", "container-scaling-rules", "workspace-ai-topups", "workspace-ai-autoreload", "workspace-pro-price-migration", "agent-sandbox", "agent-sandbox-chatgpt-chat", "workspace-assistant", "agent-workbench-trace", "workspace-audit-log", "mobile-app", "object-storage-s3", "google-ads-integration", "chat-extensions", "chat-extensions-cloudflare-browser", "realtime-dev-preview",
+]);
 export type PlatformFeatureFlagKey = z.infer<typeof platformFeatureFlagKeySchema>;
 export const platformFeatureFlagKeys = platformFeatureFlagKeySchema.options;
 
@@ -86,7 +197,7 @@ const aiModelPricesSchema = z.object({
  * value a later release saved stays readable after a rollback.
  */
 export const aiModelsFlagModelSchema = z.object({
-  provider: z.enum(["openai", "anthropic"]),
+  provider: z.enum(["openai", "anthropic", "google"]),
   /** The provider's API model ID, e.g. `gpt-6.1-sol` or `claude-haiku-5-5`. */
   model: z
     .string()
@@ -193,7 +304,7 @@ export const platformJsonFeatureFlags = {
   "ai-models": {
     label: "AI models",
     description:
-      "OpenAI and Anthropic models offered beyond the built-in ones, with their prices. A person's or organisation's setting adds models to everyone's list, so it can be used to try a new model before everyone gets it. A model must have the same name and prices in every setting that names it. Changes reach the Agent within a minute.",
+      "OpenAI and Anthropic models offered beyond the built-in ones, with their prices. A person's or workspace's setting adds models to everyone's list, so it can be used to try a new model before everyone gets it. A model must have the same name and prices in every setting that names it. Changes reach the Agent within a minute.",
     schema: aiModelsFlagValueSchema,
     input: aiModelsFlagInputSchema,
     defaultValue: { models: [] } as AiModelsFlagValue,
@@ -210,7 +321,9 @@ export const platformJsonFeatureFlagKeys = platformJsonFeatureFlagKeySchema.opti
 export type PlatformJsonFeatureFlagValue = AiModelsFlagValue;
 
 /** Any flag an administrator can set: on/off or JSON. */
-export const platformAnyFeatureFlagKeySchema = z.enum(["chatgpt-sign-in", "claude-sign-in", "container-compute", "ai-models"]);
+export const platformAnyFeatureFlagKeySchema = z.enum([
+  "chatgpt-sign-in", "claude-sign-in", "container-compute", "container-image-builds", "container-app-network", "container-rolling-deploys", "container-volume-backups", "container-scaling-rules", "workspace-ai-topups", "workspace-ai-autoreload", "workspace-pro-price-migration", "agent-sandbox", "agent-sandbox-chatgpt-chat", "workspace-assistant", "agent-workbench-trace", "workspace-audit-log", "mobile-app", "object-storage-s3", "google-ads-integration", "chat-extensions", "chat-extensions-cloudflare-browser", "realtime-dev-preview", "ai-models",
+]);
 export type PlatformAnyFeatureFlagKey = z.infer<typeof platformAnyFeatureFlagKeySchema>;
 
 export function isPlatformJsonFeatureFlag(key: string): key is PlatformJsonFeatureFlagKey {
@@ -254,6 +367,7 @@ export function resolvePlatformJsonFeatureFlag(
 export const platformFeatureFlagEvaluationSchema = z.object({
   flags: z.record(z.string(), z.boolean()),
   values: z.record(z.string(), z.unknown()).optional(),
+  workspaceHintFlags: z.array(z.string()).optional(),
 });
 
 export function platformFeatureFlagValues(
