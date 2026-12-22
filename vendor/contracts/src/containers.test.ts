@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { parseAuthoredManifest, parseManifest, resolveAuthoredManifest } from "./manifest.js";
 import { appRoutesSchema, compileAppRoutes, matchAppRoute, parseAppRouteRequest } from "./app-routes.js";
 import {
@@ -503,9 +504,19 @@ describe("the page a site visitor gets for a compute refusal", () => {
     expect(paused).toContain("prefers-color-scheme:dark");
     expect(paused).toContain("<h1>This site isn't available right now</h1><p>Please try again later.</p>");
     expect(paused).toContain("COMPUTE_SERVICE_UNAVAILABLE · &#60;id-1&#62;");
-    expect(paused).not.toMatch(/<script|<form|<a |OpenCloud|Sprout|containers get|service web/i);
-    expect(computeRefusalPage({ statusCode: 503, code: "COMPUTE_STARTING_PENDING", details: { retryable: true } }, "id-2")).toContain("Please try again in a moment.");
-    expect(computeRefusalPage({ statusCode: 429, code: "COMPUTE_CONCURRENCY_EXCEEDED" }, "id-3")).toContain("<h1>This site is busy right now</h1><p>Please try again in a moment.</p>");
+    expect(paused).not.toMatch(/<script|<form|<a |http-equiv="refresh"|class="spinner"|OpenCloud|Sprout|containers get|service web/i);
+    const starting = computeRefusalPage({ statusCode: 503, code: "COMPUTE_STARTING_PENDING", details: { retryable: true } }, "id-2");
+    expect(starting).toContain('<meta http-equiv="refresh" content="3">');
+    expect(starting).toContain('<div class="spinner" aria-hidden="true"></div>');
+    expect(starting).toContain("<h1>Starting up, back in a moment</h1>");
+    expect(starting).toContain("Please try again in a moment. This page will refresh automatically.");
+    expect(starting).not.toMatch(/<script|<form|<a |OpenCloud|Sprout/i);
+    const transient = computeRefusalPage({ statusCode: 503, code: "COMPUTE_HOST_UNAVAILABLE", details: { retryable: true } }, "id-2b");
+    expect(transient).toContain('<meta http-equiv="refresh" content="3">');
+    expect(transient).toContain("<h1>Back in a moment</h1>");
+    const busy = computeRefusalPage({ statusCode: 429, code: "COMPUTE_CONCURRENCY_EXCEEDED", details: { retryable: true } }, "id-3");
+    expect(busy).toContain("<h1>This site is busy right now</h1><p>Please try again in a moment.</p>");
+    expect(busy).not.toMatch(/http-equiv="refresh"|class="spinner"/i);
   });
 });
 
@@ -592,5 +603,82 @@ describe("authored container source builds", () => {
       ...base,
       containers: [{ ...buildService, build: { dockerfile: "containers/web/Dockerfile", timeoutSeconds: 1801 } }],
     })).toThrow();
+  });
+
+  it("omits permissions.realtime when unset so serialized manifests stay readable on Release N", () => {
+    const legacyPermissions = z.object({
+      functions: z.array(z.string()),
+      metrics: z.array(z.string()),
+    }).strict();
+    const parsed = parseManifest({ ...base, containers: [service] });
+    expect(parsed.schemaVersion).toBe(3);
+    if (parsed.schemaVersion !== 3) return;
+    const serialized = JSON.parse(JSON.stringify(parsed)) as {
+      containers: Array<{ permissions: Record<string, unknown> }>;
+    };
+    expect(serialized.containers[0]!.permissions).not.toHaveProperty("realtime");
+    expect(legacyPermissions.safeParse(serialized.containers[0]!.permissions).success).toBe(true);
+
+    const withRealtime = parseManifest({
+      ...base,
+      containers: [{ ...service, permissions: { realtime: true } }],
+    });
+    if (withRealtime.schemaVersion !== 3) return;
+    expect(withRealtime.containers![0]!.permissions.realtime).toBe(true);
+
+    // Explicit default realtime: false and realtime: { publicAccess: "none" } normalize away
+    // so stored manifests stay strictly readable by Release N parsers.
+    const releaseNManifest = z.object({
+      schemaVersion: z.literal(3),
+      appId: z.string(),
+      frontend: z.object({ directory: z.string(), spa: z.boolean() }).strict(),
+      runtime: z.object({ sdk: z.object({ version: z.string() }).strict() }).strict(),
+      migrations: z.array(z.unknown()),
+      functions: z.array(z.unknown()),
+      cron: z.array(z.unknown()),
+      queues: z.array(z.unknown()),
+      health: z.object({ path: z.string() }).strict(),
+      secrets: z.record(z.string(), z.unknown()),
+      integrations: z.record(z.string(), z.unknown()),
+      containers: z.array(
+        z.object({
+          name: z.string(),
+          kind: z.literal("service"),
+          image: z.string(),
+          permissions: legacyPermissions,
+        }).passthrough(),
+      ),
+    }).strict();
+    const withFalseRealtime = parseManifest({
+      ...base,
+      realtime: { publicAccess: "none" },
+      containers: [{ ...service, permissions: { realtime: false } }],
+    });
+    expect("realtime" in withFalseRealtime).toBe(false);
+    if (withFalseRealtime.schemaVersion !== 3) return;
+    expect("realtime" in withFalseRealtime.containers![0]!.permissions).toBe(false);
+    const roundTripped = JSON.parse(JSON.stringify(withFalseRealtime));
+    expect(releaseNManifest.safeParse(roundTripped).success).toBe(true);
+  });
+
+  it("keeps reader tolerance for container websocket timeout fields up to 86400s", () => {
+    const parsed = parseManifest({
+      ...base,
+      runtime: { sdk: { version: "2.10.0" } },
+      containers: [{
+        ...service,
+        service: {
+          ...service.service,
+          websocketIdleTimeoutSeconds: 300,
+          websocketMaxDurationSeconds: 86_400,
+        },
+      }],
+    });
+    expect(parsed.schemaVersion).toBe(3);
+    if (parsed.schemaVersion !== 3) return;
+    const container = parsed.containers![0]!;
+    if (container.kind !== "service") return;
+    expect(container.service.websocketIdleTimeoutSeconds).toBe(300);
+    expect(container.service.websocketMaxDurationSeconds).toBe(86_400);
   });
 });

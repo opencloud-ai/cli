@@ -1088,6 +1088,45 @@ describe("ingress protocol 1: route intents, route grants and the route table", 
       { extra: true },
     ])
       expect(computeRouteIntentSchema.safeParse(intent(changes)).success).toBe(false);
+    // Ingress protocol v3: WebSocket allows up to 24h deadline + idle timeout; non-WS stays capped at 3,600s.
+    expect(
+      computeRouteIntentSchema.safeParse(
+        intent({
+          ingressProtocol: 3,
+          websocket: true,
+          websocketIdleTimeoutMs: 300_000,
+          requestDeadline: at(86_400),
+        }),
+      ).success,
+    ).toBe(true);
+    expect(
+      computeRouteIntentSchema.safeParse(
+        intent({
+          ingressProtocol: 3,
+          websocket: true,
+          websocketIdleTimeoutMs: 300_000,
+          requestDeadline: at(86_401),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      computeRouteIntentSchema.safeParse(
+        intent({
+          ingressProtocol: 3,
+          websocket: false,
+          requestDeadline: at(3_601),
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      computeRouteIntentSchema.safeParse(
+        intent({
+          ingressProtocol: 3,
+          websocket: true,
+          websocketIdleTimeoutMs: 14_999,
+        }),
+      ).success,
+    ).toBe(false);
     expect(splitComputeToken("Ym9keQ.c2ln")).toEqual({ body: "Ym9keQ", signature: "c2ln" });
     for (const token of ["only-body", "a.b.c", "a b.c", ".sig", `${"a".repeat(16_385)}.b`])
       expect(splitComputeToken(token)).toBeNull();
@@ -1187,10 +1226,31 @@ describe("ingress protocol 1: route intents, route grants and the route table", 
     };
     expect(shape.safeParse(capabilities).success).toBe(true);
     expect(shape.safeParse({ ...capabilities, ingressProtocols: [1] }).success).toBe(true);
+    expect(shape.safeParse({ ...capabilities, ingressProtocols: [1, 2], unlimitedServiceConcurrency: true }).success).toBe(true);
     expect(shape.safeParse({ ...capabilities, ingressProtocols: [] }).success).toBe(false);
   });
   it("routes, waits for or refuses an intent the way every gateway does", async () => {
-    const { computeRouteDecision, computeRouteIntentSchema } = await import("./index.js");
+    const {
+      computeRouteDecision,
+      computeRouteIntentSchema,
+      COMPUTE_INGRESS_PROTOCOL,
+      COMPUTE_SUPPORTED_INGRESS_PROTOCOLS,
+      isLegacyIngressConcurrency,
+      isLegacyLaunchConcurrency,
+      negotiatedCopyIngressProtocol,
+    } = await import("./index.js");
+    expect(isLegacyLaunchConcurrency(100)).toBe(true);
+    expect(isLegacyLaunchConcurrency(101)).toBe(false);
+    expect(isLegacyLaunchConcurrency(null)).toBe(false);
+    expect(isLegacyIngressConcurrency(1_000)).toBe(true);
+    expect(isLegacyIngressConcurrency(1_001)).toBe(false);
+    expect(isLegacyIngressConcurrency(null)).toBe(false);
+    expect(negotiatedCopyIngressProtocol([1], 20)).toBe(1);
+    expect(negotiatedCopyIngressProtocol([1, 2], 20)).toBe(2);
+    expect(negotiatedCopyIngressProtocol([1], null)).toBeNull();
+    expect(negotiatedCopyIngressProtocol([1, 2], null)).toBe(2);
+    expect(negotiatedCopyIngressProtocol([1], 1_001)).toBeNull();
+    expect(negotiatedCopyIngressProtocol([1, 2], 1_001)).toBe(2);
     const parsed = computeRouteIntentSchema.parse(intent());
     const grant = {
       protocolVersion: 1 as const,
@@ -1219,6 +1279,35 @@ describe("ingress protocol 1: route intents, route grants and the route table", 
     const fresh = { generatedAt: at(1) },
       stale = { generatedAt: at(-1) };
     expect(computeRouteDecision(fresh, revision, parsed)).toEqual({ kind: "route", copies: [ready] });
+    expect(computeRouteDecision(fresh, revision, parsed, COMPUTE_SUPPORTED_INGRESS_PROTOCOLS)).toEqual({
+      kind: "route",
+      copies: [ready],
+    });
+    const unlimitedV1Copy = { ...ready, grant: { ...grant, concurrency: null } };
+    const unlimitedV2Copy = { ...unlimitedV1Copy, ingressProtocols: [1, 2] };
+    expect(
+      computeRouteDecision(
+        fresh,
+        { ...revision, concurrency: null, instances: [unlimitedV1Copy] },
+        parsed,
+        COMPUTE_SUPPORTED_INGRESS_PROTOCOLS,
+      ),
+    ).toEqual({ kind: "wait", reason: "starting" });
+    expect(
+      computeRouteDecision(
+        fresh,
+        { ...revision, concurrency: null, instances: [unlimitedV1Copy, unlimitedV2Copy] },
+        parsed,
+      ),
+    ).toEqual({ kind: "route", copies: [unlimitedV2Copy] });
+    expect(
+      computeRouteDecision(
+        fresh,
+        { ...revision, concurrency: null, instances: [unlimitedV1Copy, unlimitedV2Copy] },
+        parsed,
+        COMPUTE_INGRESS_PROTOCOL,
+      ),
+    ).toEqual({ kind: "wait", reason: "starting" });
     expect(computeRouteDecision(stale, undefined, parsed)).toEqual({ kind: "wait", reason: "stale" });
     expect(computeRouteDecision(fresh, undefined, parsed)).toMatchObject({ code: "COMPUTE_REVISION_UNAVAILABLE" });
     expect(computeRouteDecision(fresh, { ...revision, instances: [] }, parsed)).toEqual({

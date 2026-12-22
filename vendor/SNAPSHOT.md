@@ -1,5 +1,17 @@
 # Public platform snapshots
 
+## CLI 3.32.0 SDK 2.10.0, Centrifugo Realtime, and Compute ingress protocol v3
+
+`contracts/src/{containers,containers.test,manifest,manifest.test,feature-flags,feature-flags.test}.ts`,
+`compute-protocol/src/{index,index.test}.ts`, `browser-client/src/{index,index.test}.ts`,
+and `server/src/{index,index.test}.ts` are verbatim snapshots from platform
+`main` commit `1d06dc8b5` (incorporating PR #679). That adds SDK `2.10.0`,
+schema-3 `realtime: { publicAccess: "none" | "subscribe" }`, optional
+container `permissions.realtime`, container service
+`websocketIdleTimeoutSeconds` / `websocketMaxDurationSeconds`, Compute ingress
+protocol v3, email `replyTo`, and sets `DEFAULT_SDK_VERSION = "2.10.0"` for
+`opencloud init` and unpinned manifests.
+
 ## CLI 3.30.0 unlimited container service concurrency (`null` default, `1..10000` explicit bound)
 
 `compute-protocol/src/index.ts` (and `index.test.ts`, `tar-volume-scanner.ts`,

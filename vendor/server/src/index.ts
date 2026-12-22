@@ -1,5 +1,5 @@
 /** Exact version of the Function SDK materialized with this deployment. */
-export const OPEN_CLOUD_SDK_VERSION = "2.9.0";
+export const OPEN_CLOUD_SDK_VERSION = "2.10.0";
 
 export type OpenCloudEnvironment = "dev" | "production";
 
@@ -48,6 +48,7 @@ export interface OpenCloudFunctionContext<Input> {
   email: OpenCloudEmailClient;
   notifications: OpenCloudNotificationsClient;
   jobs: OpenCloudJobsClient;
+  realtime: OpenCloudRealtimeClient;
   containers: OpenCloudContainersClient;
   agentTasks: OpenCloudAgentTasksClient;
   integrations: OpenCloudIntegrationsClient;
@@ -66,6 +67,16 @@ export type OpenCloudFunctionResult =
   | boolean
   | null
   | undefined;
+
+export interface OpenCloudRealtimeClient {
+  /** Publish an event to an app Realtime topic (`ephemeral: true` skips replay history). */
+  publish(
+    topic: string,
+    event: string,
+    payload?: unknown,
+    options?: { ephemeral?: boolean },
+  ): Promise<void>;
+}
 
 export interface OpenCloudAgentTaskStatus {
   id: string;
@@ -2036,6 +2047,8 @@ interface RuntimeBindings {
   notificationsToken: string | null;
   jobsUrl: string | null;
   jobsToken: string | null;
+  realtimeUrl: string | null;
+  realtimeToken: string | null;
   containersUrl: string | null;
   containersToken: string | null;
   agentTasksUrl: string | null;
@@ -2190,6 +2203,7 @@ async function createContext<Input>(
     email: emailClient(bindings, requestId),
     notifications: notificationsClient(bindings, requestId),
     jobs: jobsClient(bindings, user?.id ?? null, requestId),
+    realtime: realtimeClient(bindings, user?.id ?? null, requestId),
     containers: containersClient(bindings, requestId),
     agentTasks: agentTasksClient(bindings, requestId),
     integrations: integrationsClient(bindings, requestId),
@@ -3360,6 +3374,93 @@ function containersClient(bindings: RuntimeBindings, requestId: string): OpenClo
   };
 }
 
+function realtimeClient(
+  bindings: RuntimeBindings,
+  userId: string | null,
+  requestId: string,
+): OpenCloudRealtimeClient {
+  return {
+    async publish(topic, event, payload, options) {
+      if (!bindings.realtimeUrl || !bindings.realtimeToken) {
+        throw new OpenCloudError(
+          "Realtime publishing is unavailable in this Function runtime",
+          {
+            code: "REALTIME_UNAVAILABLE",
+            status: 503,
+            requestId,
+            retryable: true,
+          },
+        );
+      }
+      if (!/^[a-z][a-z0-9-]{0,62}$/.test(topic)) {
+        throw new OpenCloudError("Realtime topic is invalid", {
+          code: "REALTIME_INVALID_TOPIC",
+          status: 400,
+          requestId,
+          retryable: false,
+        });
+      }
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}$/.test(event)) {
+        throw new OpenCloudError("Realtime event name is invalid", {
+          code: "REALTIME_INVALID_EVENT",
+          status: 400,
+          requestId,
+          retryable: false,
+        });
+      }
+      const value = payload === undefined ? null : payload;
+      let serialized: string;
+      try {
+        serialized = JSON.stringify({
+          topic,
+          event,
+          payload: value,
+          ...(options?.ephemeral ? { ephemeral: true } : {}),
+        });
+      } catch {
+        throw new OpenCloudError("Realtime payload must be JSON-serializable", {
+          code: "REALTIME_INVALID_PAYLOAD",
+          status: 400,
+          requestId,
+          retryable: false,
+        });
+      }
+      if (new TextEncoder().encode(JSON.stringify(value)).byteLength > 49_152) {
+        throw new OpenCloudError("Realtime payload must be 48 KiB or smaller", {
+          code: "REALTIME_PAYLOAD_TOO_LARGE",
+          status: 413,
+          requestId,
+          retryable: false,
+        });
+      }
+      const headers = new Headers({
+        accept: "application/json",
+        "content-type": "application/json",
+        "x-opencloud-app-id": bindings.appId,
+        "x-opencloud-deployment-version": bindings.deploymentVersion,
+        "x-opencloud-environment": bindings.environment,
+        "x-opencloud-function-namespace": bindings.functionNamespace,
+        "x-opencloud-dev-session-id": bindings.devSessionId ?? "",
+        "x-opencloud-function-name": bindings.functionName,
+        "x-opencloud-user-id": userId ?? "",
+        "x-opencloud-realtime-token": bindings.realtimeToken,
+        "x-request-id": requestId,
+      });
+      const response = await safeFetch(
+        new URL(bindings.realtimeUrl),
+        {
+          method: "POST",
+          headers,
+          body: serialized,
+          signal: AbortSignal.timeout(10_000),
+        },
+        requestId,
+      );
+      if (!response.ok) throw await responseError(response, requestId);
+    },
+  };
+}
+
 function jobsClient(
   bindings: RuntimeBindings,
   userId: string | null,
@@ -4444,6 +4545,8 @@ function runtimeBindings(deno: DenoLike): RuntimeBindings {
       deno.env.get("OPENCLOUD_NOTIFICATIONS_TOKEN") || null,
     jobsUrl: deno.env.get("OPENCLOUD_JOBS_URL") || null,
     jobsToken: deno.env.get("OPENCLOUD_JOBS_TOKEN") || null,
+    realtimeUrl: deno.env.get("OPENCLOUD_REALTIME_URL") || null,
+    realtimeToken: deno.env.get("OPENCLOUD_REALTIME_TOKEN") || null,
     containersUrl: deno.env.get("OPENCLOUD_CONTAINERS_URL") || null,
     containersToken: deno.env.get("OPENCLOUD_CONTAINERS_TOKEN") || null,
     agentTasksUrl: deno.env.get("OPENCLOUD_AGENT_TASKS_URL") || null,

@@ -6,7 +6,7 @@
  * HTTP responses deliberately stay behind this module.
  */
 
-export const OPEN_CLOUD_SDK_VERSION = "2.9.0";
+export const OPEN_CLOUD_SDK_VERSION = "2.10.0";
 
 export type OpenCloudEnvironment = "dev" | "production";
 export type OpenCloudVisibility = "public" | "private";
@@ -177,6 +177,32 @@ export interface OpenCloudRealtimeMessage {
   payload: unknown;
 }
 
+export type OpenCloudRealtimeState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "reconnecting";
+
+export interface OpenCloudRealtimeSubscribeOptions {
+  onStateChange?: (state: OpenCloudRealtimeState) => void;
+  onRecoveryGap?: () => void;
+}
+
+export interface OpenCloudRealtimePublishOptions {
+  ephemeral?: boolean;
+}
+
+export interface OpenCloudRealtimePresenceClient {
+  clientId: string;
+  userId: string;
+  info?: Record<string, unknown>;
+}
+
+export interface OpenCloudRealtimePresenceEvent {
+  type: "join" | "leave";
+  client: OpenCloudRealtimePresenceClient;
+}
+
 export type OpenCloudTelemetrySurface =
   | "page"
   | "rest"
@@ -317,8 +343,19 @@ export interface OpenCloudRealtimeClient {
   subscribe(
     topic: string,
     handler: (message: OpenCloudRealtimeMessage) => void,
+    options?: OpenCloudRealtimeSubscribeOptions,
   ): Promise<() => void>;
-  publish(topic: string, event: string, payload: unknown): Promise<void>;
+  publish(
+    topic: string,
+    event: string,
+    payload: unknown,
+    options?: OpenCloudRealtimePublishOptions,
+  ): Promise<void>;
+  presence(topic: string): Promise<OpenCloudRealtimePresenceClient[]>;
+  subscribePresence(
+    topic: string,
+    handler: (event: OpenCloudRealtimePresenceEvent) => void,
+  ): Promise<() => void>;
 }
 
 export interface OpenCloudTelemetryClient {
@@ -377,6 +414,7 @@ interface RuntimeConfig {
     applicationServerKey: string;
   } | null;
   functions: RuntimeFunction[];
+  devSessionId?: string;
 }
 
 interface WireSession {
@@ -740,6 +778,7 @@ function parseRuntimeConfig(value: unknown, expectedOrigin: string): RuntimeConf
     files,
     notifications,
     functions,
+    ...(typeof input.devSessionId === "string" ? { devSessionId: input.devSessionId } : {}),
   };
 }
 
@@ -2117,298 +2156,916 @@ class NotificationsClient implements OpenCloudNotificationsClient {
   }
 }
 
-type RealtimeState = "idle" | "connecting" | "joined" | "reconnecting" | "closed";
+interface RealtimeTokenResponse {
+  token: string;
+  expiresAt: string;
+  refreshAfter: string;
+  websocketPath: string;
+  appId: string;
+  environment: "production" | "dev";
+  devSessionId?: string;
+}
 
-class RealtimeChannel {
-  private state: RealtimeState = "idle";
-  private socket: WebSocket | undefined;
-  private joinReference: string | undefined;
-  private reference = 0;
-  private reconnectAttempt = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
-  private heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
-  private connectPromise: Promise<void> | undefined;
-  private resolveConnect: (() => void) | undefined;
-  private rejectConnect: ((error: unknown) => void) | undefined;
-  private closed = false;
-  readonly handlers = new Set<(message: OpenCloudRealtimeMessage) => void>();
+interface RealtimeTopicEntry {
+  readonly topic: string;
+  channel: string;
+  readonly handlers: Set<{
+    fn: (message: OpenCloudRealtimeMessage) => void;
+    onStateChange?: ((state: OpenCloudRealtimeState) => void) | undefined;
+    onRecoveryGap?: (() => void) | undefined;
+  }>;
+  readonly presenceHandlers: Set<(event: OpenCloudRealtimePresenceEvent) => void>;
+  subscribed: boolean;
+  epoch: string | undefined;
+  offset: number | undefined;
+  lastSeenOffset: number | undefined;
+  subscribePromise: Promise<void> | undefined;
+  bufferedPushes: Array<{ offset?: number; data?: { event?: unknown; payload?: unknown } }>;
+  presenceHolds: number;
+}
 
-  constructor(
-    private readonly name: string,
-    private readonly runtime: RuntimeCore,
-  ) {
-    if (!REALTIME_NAME.test(name)) {
-      throw invalidArgument("OpenCloud Realtime topic is invalid", "realtime");
-    }
+interface PendingRealtimeCommand {
+  resolve: (message: Record<string, unknown>) => void;
+  reject: (error: unknown) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const REALTIME_MAX_PAYLOAD_BYTES = 49_152;
+const REALTIME_COMMAND_TIMEOUT_MS = 10_000;
+
+function parseRealtimePresenceClient(raw: unknown): OpenCloudRealtimePresenceClient | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const clientId = typeof record.client === "string" ? record.client : "";
+  const userId = typeof record.user === "string" ? record.user : "";
+  if (!clientId) return null;
+  const info =
+    record.conn_info && typeof record.conn_info === "object" && !Array.isArray(record.conn_info)
+      ? (record.conn_info as Record<string, unknown>)
+      : record.chan_info && typeof record.chan_info === "object" && !Array.isArray(record.chan_info)
+        ? (record.chan_info as Record<string, unknown>)
+        : undefined;
+  return info ? { clientId, userId, info } : { clientId, userId };
+}
+
+function parseRealtimeTokenResponse(value: unknown): RealtimeTokenResponse {
+  const input = object(value, "realtime");
+  const environment = input.environment;
+  if (environment !== "production" && environment !== "dev") {
+    throw invalidResponse("Invalid OpenCloud response field: environment", "realtime");
   }
-
-  connect(): Promise<void> {
-    if (this.closed) {
-      return Promise.reject(new OpenCloudError("OpenCloud Realtime subscription is closed", {
-        code: "SUBSCRIPTION_CLOSED",
-        surface: "realtime",
-      }));
-    }
-    if (this.state === "joined") return Promise.resolve();
-    if (!this.connectPromise) {
-      this.connectPromise = new Promise<void>((resolve, reject) => {
-        this.resolveConnect = resolve;
-        this.rejectConnect = reject;
-      });
-      void this.open(false);
-    }
-    return this.connectPromise;
-  }
-
-  async publish(event: string, payload: unknown): Promise<void> {
-    if (!EVENT_NAME.test(event)) {
-      throw invalidArgument("OpenCloud Realtime event is invalid", "realtime");
-    }
-    await this.connect();
-    if (!this.socket || this.socket.readyState !== 1 || !this.joinReference) {
-      throw invalidResponse("OpenCloud Realtime subscription is not joined", "realtime");
-    }
-    const config = await this.runtime.config();
-    this.socket.send(JSON.stringify({
-      topic: `realtime:app:${config.appId}:${this.name}`,
-      event: "broadcast",
-      payload: { type: "broadcast", event, payload },
-      ref: this.nextReference(),
-      join_ref: this.joinReference,
-    }));
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.clearTimers();
-    this.socket?.close(1000, "client closed");
-    this.socket = undefined;
-    this.rejectConnect?.(new OpenCloudError("OpenCloud Realtime subscription was closed", {
-      code: "SUBSCRIPTION_CLOSED",
-      surface: "realtime",
-    }));
-    this.clearPending();
-    this.state = "closed";
-  }
-
-  private async open(reconnecting: boolean): Promise<void> {
-    try {
-      const config = await this.runtime.config();
-      if (!config.capabilities.realtime) {
-        throw capabilityUnavailable("realtime", "realtime");
-      }
-      const session = await this.runtime.session(reconnecting);
-      if (!session) {
-        throw new OpenCloudError("An OpenCloud user session is required", {
-          code: "AUTH_REQUIRED",
-          surface: "realtime",
-          status: 401,
-        });
-      }
-      if (typeof globalThis.WebSocket !== "function") {
-        throw capabilityUnavailable("realtime", "realtime");
-      }
-      if (this.closed) return;
-      this.state = reconnecting ? "reconnecting" : "connecting";
-      const target = new URL(config.runtimeOrigin);
-      target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
-      target.pathname = "/realtime/v1/websocket";
-      const realtimeQuery = new URLSearchParams({ vsn: "1.0.0" });
-      target.search = realtimeQuery.toString();
-      const socket = new globalThis.WebSocket(target);
-      this.socket = socket;
-      socket.addEventListener("open", () => this.join(socket, config, session));
-      socket.addEventListener("message", (event) => this.message(socket, event.data));
-      socket.addEventListener("close", () => {
-        if (socket !== this.socket) return;
-        this.socket = undefined;
-        this.stopHeartbeat();
-        if (!this.closed) this.scheduleReconnect();
-      });
-      socket.addEventListener("error", () => {
-        if (socket === this.socket) socket.close();
-      });
-    } catch (cause) {
-      if (cause instanceof OpenCloudError &&
-          ["AUTH_REQUIRED", "CAPABILITY_UNAVAILABLE"].includes(cause.code)) {
-        this.rejectConnect?.(cause);
-        this.clearPending();
-        this.state = "idle";
-        return;
-      }
-      if (!this.closed) this.scheduleReconnect();
-    }
-  }
-
-  private join(socket: WebSocket, config: RuntimeConfig, session: WireSession): void {
-    const ref = this.nextReference();
-    this.joinReference = ref;
-    socket.send(JSON.stringify({
-      topic: `realtime:app:${config.appId}:${this.name}`,
-      event: "phx_join",
-      payload: {
-        config: {
-          private: true,
-          broadcast: { ack: true, self: true },
-          presence: { enabled: false },
-          postgres_changes: [],
-        },
-        access_token: session.accessToken,
-      },
-      ref,
-      join_ref: ref,
-    }));
-  }
-
-  private message(socket: WebSocket, source: unknown): void {
-    if (socket !== this.socket) return;
-    let message: { event?: string; ref?: string; payload?: { status?: string; event?: string; payload?: unknown } };
-    try {
-      const text = typeof source === "string"
-        ? source
-        : source instanceof ArrayBuffer
-          ? new TextDecoder().decode(source)
-          : String(source);
-      message = JSON.parse(text) as typeof message;
-    } catch {
-      return;
-    }
-    if (message.event === "phx_reply" && message.ref === this.joinReference) {
-      if (message.payload?.status === "ok") {
-        this.reconnectAttempt = 0;
-        this.state = "joined";
-        this.resolveConnect?.();
-        this.clearPending();
-        this.startHeartbeat();
-      } else {
-        socket.close();
-      }
-      return;
-    }
-    if (message.event === "broadcast" && typeof message.payload?.event === "string") {
-      const value = { event: message.payload.event, payload: message.payload.payload };
-      for (const handler of this.handlers) handler(value);
-    }
-    if (message.event === "phx_close" || message.event === "phx_error") socket.close();
-  }
-
-  private scheduleReconnect(): void {
-    if (this.closed || this.reconnectTimer) return;
-    this.state = "reconnecting";
-    const delay = Math.min(10_000, 500 * 2 ** this.reconnectAttempt);
-    this.reconnectAttempt += 1;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = undefined;
-      void this.open(true);
-    }, delay);
-  }
-
-  private startHeartbeat(): void {
-    this.stopHeartbeat();
-    const heartbeat = () => {
-      if (this.socket?.readyState === 1 && this.state === "joined") {
-        this.socket.send(JSON.stringify({
-          topic: "phoenix",
-          event: "heartbeat",
-          payload: {},
-          ref: this.nextReference(),
-        }));
-        this.heartbeatTimer = setTimeout(heartbeat, 25_000);
-      }
-    };
-    this.heartbeatTimer = setTimeout(heartbeat, 25_000);
-  }
-
-  private stopHeartbeat(): void {
-    if (this.heartbeatTimer !== undefined) clearTimeout(this.heartbeatTimer);
-    this.heartbeatTimer = undefined;
-  }
-
-  private clearTimers(): void {
-    this.stopHeartbeat();
-    if (this.reconnectTimer !== undefined) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = undefined;
-  }
-
-  private clearPending(): void {
-    this.connectPromise = undefined;
-    this.resolveConnect = undefined;
-    this.rejectConnect = undefined;
-  }
-
-  private nextReference(): string {
-    this.reference += 1;
-    return String(this.reference);
-  }
+  return {
+    token: string(input.token, "token"),
+    expiresAt: iso(input.expiresAt, "expiresAt"),
+    refreshAfter: iso(input.refreshAfter, "refreshAfter"),
+    websocketPath: string(input.websocketPath, "websocketPath"),
+    appId: string(input.appId, "appId"),
+    environment,
+    ...(typeof input.devSessionId === "string" ? { devSessionId: input.devSessionId } : {}),
+  };
 }
 
 class RealtimeClient {
-  private readonly channels = new Map<string, RealtimeChannel>();
+  private readonly topics = new Map<string, RealtimeTopicEntry>();
+  private readonly pendingEntries = new Map<string, Promise<RealtimeTopicEntry>>();
+  private readonly channelToTopic = new Map<string, string>();
+  private readonly pending = new Map<number, PendingRealtimeCommand>();
+  private socket: WebSocket | undefined;
+  private socketConnected = false;
+  private connectPromise: Promise<void> | undefined;
+  private cancelHandshake: ((error: unknown) => void) | undefined;
+  private connectionGeneration = 0;
+  private refreshPromise: Promise<void> | undefined;
+  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private resubscribeTimer: ReturnType<typeof setTimeout> | undefined;
+  private reconnectAttempt = 0;
+  private resubscribeAttempt = 0;
+  private nextId = 0;
+  private lastToken: RealtimeTokenResponse | undefined;
+  private state: OpenCloudRealtimeState = "disconnected";
   private lifecycleInstalled = false;
+  private disposed = false;
 
   constructor(private readonly runtime: RuntimeCore) {}
 
   async subscribe(
     topic: string,
     handler: (message: OpenCloudRealtimeMessage) => void,
+    options?: OpenCloudRealtimeSubscribeOptions,
   ): Promise<() => void> {
+    this.assertTopic(topic);
+    this.disposed = false;
     this.installLifecycle();
-    const channel = this.channel(topic);
-    channel.handlers.add(handler);
+    const entry = await this.getOrCreateEntry(topic);
+    let notifiedConnected = false;
+    const onStateChange = options?.onStateChange
+      ? (next: OpenCloudRealtimeState) => {
+          if (next === "connected") notifiedConnected = true;
+          options.onStateChange!(next);
+        }
+      : undefined;
+    const registration = {
+      fn: handler,
+      onStateChange,
+      onRecoveryGap: options?.onRecoveryGap,
+    };
+    entry.handlers.add(registration);
+    if (this.socketConnected && entry.subscribed) {
+      onStateChange?.("connected");
+    }
     try {
-      await channel.connect();
+      await this.ensureTopicSubscribed(entry);
     } catch (cause) {
-      channel.handlers.delete(handler);
-      if (!channel.handlers.size) {
-        channel.close();
-        this.channels.delete(topic);
+      entry.handlers.delete(registration);
+      this.cleanupTopicIfEmpty(entry);
+      throw cause;
+    }
+    if (!notifiedConnected && this.socketConnected && entry.subscribed) {
+      onStateChange?.("connected");
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      entry.handlers.delete(registration);
+      this.cleanupTopicIfEmpty(entry);
+    };
+  }
+
+  async publish(
+    topic: string,
+    event: string,
+    payload: unknown,
+    options?: OpenCloudRealtimePublishOptions,
+  ): Promise<void> {
+    this.assertTopic(topic);
+    if (!EVENT_NAME.test(event)) {
+      throw invalidArgument("OpenCloud Realtime event is invalid", "realtime");
+    }
+    const config = await this.runtime.config();
+    if (!config.capabilities.realtime) {
+      throw capabilityUnavailable("realtime", "realtime");
+    }
+    const value = payload === undefined ? null : payload;
+    let body: string;
+    try {
+      body = JSON.stringify({
+        topic,
+        event,
+        payload: value,
+        ...(options?.ephemeral ? { ephemeral: true } : {}),
+      });
+    } catch {
+      throw invalidArgument("OpenCloud Realtime payload must be JSON-serializable", "realtime");
+    }
+    if (new TextEncoder().encode(JSON.stringify(value)).byteLength > REALTIME_MAX_PAYLOAD_BYTES) {
+      throw invalidArgument("OpenCloud Realtime payload must be 48 KiB or smaller", "realtime");
+    }
+    const response = await this.runtime.hostRequest(
+      "/_opencloud/realtime/publish",
+      {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "content-type": "application/json",
+        },
+        body,
+      },
+      "realtime",
+    );
+    await requireOk(response, "realtime");
+  }
+
+  async presence(topic: string): Promise<OpenCloudRealtimePresenceClient[]> {
+    this.assertTopic(topic);
+    this.disposed = false;
+    this.installLifecycle();
+    const entry = await this.getOrCreateEntry(topic);
+    entry.presenceHolds += 1;
+    try {
+      await this.ensureTopicSubscribed(entry);
+      const reply = await this.sendCommand({ presence: { channel: entry.channel } });
+      if (reply.error) {
+        const err = reply.error as { message?: unknown };
+        throw new OpenCloudError(
+          typeof err.message === "string" ? err.message : "Realtime presence failed",
+          { code: "REALTIME_PRESENCE_FAILED", surface: "realtime" },
+        );
       }
+      const presenceObj = reply.presence as
+        | { presence?: Record<string, unknown> }
+        | undefined;
+      const clients = presenceObj?.presence ?? {};
+      const result: OpenCloudRealtimePresenceClient[] = [];
+      for (const rawClient of Object.values(clients)) {
+        const parsed = parseRealtimePresenceClient(rawClient);
+        if (parsed) result.push(parsed);
+      }
+      return result;
+    } finally {
+      entry.presenceHolds -= 1;
+      this.cleanupTopicIfEmpty(entry);
+    }
+  }
+
+  async subscribePresence(
+    topic: string,
+    handler: (event: OpenCloudRealtimePresenceEvent) => void,
+  ): Promise<() => void> {
+    this.assertTopic(topic);
+    this.disposed = false;
+    this.installLifecycle();
+    const entry = await this.getOrCreateEntry(topic);
+    entry.presenceHandlers.add(handler);
+    try {
+      await this.ensureTopicSubscribed(entry);
+    } catch (cause) {
+      entry.presenceHandlers.delete(handler);
+      this.cleanupTopicIfEmpty(entry);
       throw cause;
     }
     let active = true;
     return () => {
       if (!active) return;
       active = false;
-      channel.handlers.delete(handler);
-      if (!channel.handlers.size) {
-        channel.close();
-        this.channels.delete(topic);
-      }
+      entry.presenceHandlers.delete(handler);
+      this.cleanupTopicIfEmpty(entry);
     };
   }
 
-  async publish(topic: string, event: string, payload: unknown): Promise<void> {
-    this.installLifecycle();
-    const existing = this.channels.get(topic);
-    const channel = existing ?? this.channel(topic);
+  dispose(): void {
+    this.disposed = true;
+    this.connectionGeneration += 1;
+    this.clearTimers();
+    const closedErr = new OpenCloudError("OpenCloud Realtime client was disposed", {
+      code: "SUBSCRIPTION_CLOSED",
+      surface: "realtime",
+    });
+    const cancel = this.cancelHandshake;
+    this.cancelHandshake = undefined;
+    cancel?.(closedErr);
+    this.rejectAllPending(closedErr);
+    this.topics.clear();
+    this.pendingEntries.clear();
+    this.channelToTopic.clear();
+    this.connectPromise = undefined;
+    this.refreshPromise = undefined;
+    this.lastToken = undefined;
+    this.socketConnected = false;
+    if (this.socket) {
+      const ws = this.socket;
+      this.socket = undefined;
+      this.safeCloseSocket(ws, 1000, "client disposed");
+    }
+    this.setState("disconnected");
+  }
+
+  private safeCloseSocket(ws: WebSocket, code: number, reason: string): void {
+    const validCode = code === 1000 || (code >= 3000 && code <= 4999) ? code : 4001;
     try {
-      await channel.publish(event, payload);
-    } finally {
-      if (!existing && !channel.handlers.size) {
-        channel.close();
-        this.channels.delete(topic);
+      ws.close(validCode, reason);
+    } catch {
+      try {
+        ws.close();
+      } catch {}
+    }
+  }
+
+  private assertTopic(topic: string): void {
+    if (!REALTIME_NAME.test(topic)) {
+      throw invalidArgument("OpenCloud Realtime topic is invalid", "realtime");
+    }
+  }
+
+  private setState(next: OpenCloudRealtimeState): void {
+    if (this.state === next) return;
+    this.state = next;
+    for (const entry of this.topics.values()) {
+      for (const reg of entry.handlers) {
+        reg.onStateChange?.(next);
       }
     }
   }
 
-  dispose(): void {
-    for (const channel of this.channels.values()) channel.close();
-    this.channels.clear();
+  private getOrCreateEntry(topic: string): Promise<RealtimeTopicEntry> {
+    const existing = this.topics.get(topic);
+    if (existing) return Promise.resolve(existing);
+    const inflight = this.pendingEntries.get(topic);
+    if (inflight) return inflight;
+    const creation = this.runtime
+      .config()
+      .then((config) => {
+        if (!config.capabilities.realtime) {
+          throw capabilityUnavailable("realtime", "realtime");
+        }
+        const already = this.topics.get(topic);
+        if (already) return already;
+        const channel =
+          config.environment === "dev" && config.devSessionId
+            ? `app_dev:${config.appId}:${config.devSessionId}:${topic}`
+            : `app_prod:${config.appId}:${topic}`;
+        const entry: RealtimeTopicEntry = {
+          topic,
+          channel,
+          handlers: new Set(),
+          presenceHandlers: new Set(),
+          subscribed: false,
+          epoch: undefined,
+          offset: undefined,
+          lastSeenOffset: undefined,
+          subscribePromise: undefined,
+          bufferedPushes: [],
+          presenceHolds: 0,
+        };
+        this.topics.set(topic, entry);
+        this.channelToTopic.set(channel, topic);
+        return entry;
+      })
+      .finally(() => {
+        if (this.pendingEntries.get(topic) === creation) {
+          this.pendingEntries.delete(topic);
+        }
+      });
+    this.pendingEntries.set(topic, creation);
+    return creation;
   }
 
-  private channel(topic: string): RealtimeChannel {
-    const existing = this.channels.get(topic);
-    if (existing) return existing;
-    const channel = new RealtimeChannel(topic, this.runtime);
-    this.channels.set(topic, channel);
-    return channel;
+  private cleanupTopicIfEmpty(entry: RealtimeTopicEntry): void {
+    if (entry.handlers.size > 0 || entry.presenceHandlers.size > 0 || entry.presenceHolds > 0) return;
+    if (this.topics.get(entry.topic) !== entry) return;
+    this.topics.delete(entry.topic);
+    this.channelToTopic.delete(entry.channel);
+    entry.bufferedPushes.length = 0;
+    if (entry.subscribed && this.socketConnected) {
+      entry.subscribed = false;
+      void this.sendCommand({ unsubscribe: { channel: entry.channel } }).catch(() => {});
+    }
+    if (this.topics.size === 0) {
+      this.clearTimers();
+      this.socketConnected = false;
+      this.connectPromise = undefined;
+      if (this.socket) {
+        const ws = this.socket;
+        this.socket = undefined;
+        ws.close(1000, "no active subscriptions");
+      }
+      this.setState("disconnected");
+    }
+  }
+
+  private async fetchToken(continuationToken?: string): Promise<RealtimeTokenResponse> {
+    const config = await this.runtime.config();
+    if (!config.capabilities.realtime) {
+      throw capabilityUnavailable("realtime", "realtime");
+    }
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (continuationToken) {
+      headers["x-opencloud-realtime-continuation"] = continuationToken;
+    }
+    const response = await this.runtime.hostRequest(
+      "/_opencloud/realtime/token",
+      { cache: "no-store", headers },
+      "realtime",
+    );
+    if (response.status === 401) {
+      throw new OpenCloudError("An OpenCloud user session is required", {
+        code: "AUTH_REQUIRED",
+        surface: "realtime",
+        status: 401,
+      });
+    }
+    await requireOk(response, "realtime");
+    const token = parseRealtimeTokenResponse(await response.json());
+    this.lastToken = token;
+    return token;
+  }
+
+  private ensureConnected(reconnecting = false): Promise<void> {
+    if (this.socketConnected && this.socket?.readyState === 1) {
+      return Promise.resolve();
+    }
+    if (this.connectPromise) return this.connectPromise;
+    this.setState(reconnecting ? "reconnecting" : "connecting");
+    const attempt = this.openSocket()
+      .then(() => {
+        if (this.connectPromise === attempt && !this.socketConnected) {
+          this.connectPromise = undefined;
+        }
+      })
+      .catch((cause) => {
+        if (this.connectPromise === attempt) {
+          this.socketConnected = false;
+          this.connectPromise = undefined;
+        }
+        throw cause;
+      });
+    this.connectPromise = attempt;
+    return attempt;
+  }
+
+  private async openSocket(): Promise<void> {
+    const gen = ++this.connectionGeneration;
+    const assertActive = () => {
+      if (this.disposed || gen !== this.connectionGeneration || this.topics.size === 0) {
+        throw new OpenCloudError("OpenCloud Realtime client was disposed", {
+          code: "SUBSCRIPTION_CLOSED",
+          surface: "realtime",
+        });
+      }
+    };
+    const config = await this.runtime.config();
+    assertActive();
+    if (!config.capabilities.realtime) {
+      throw capabilityUnavailable("realtime", "realtime");
+    }
+    if (typeof globalThis.WebSocket !== "function") {
+      throw capabilityUnavailable("realtime", "realtime");
+    }
+    const tokenInfo = await this.fetchToken(this.lastToken?.token);
+    assertActive();
+
+    const target = new URL(config.runtimeOrigin);
+    target.protocol = target.protocol === "https:" ? "wss:" : "ws:";
+    target.pathname = tokenInfo.websocketPath || "/_opencloud/realtime/connection/websocket";
+    target.search = "";
+
+    const socket = new globalThis.WebSocket(target);
+    this.socket = socket;
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (this.cancelHandshake === fail) this.cancelHandshake = undefined;
+        reject(error);
+      };
+      this.cancelHandshake = fail;
+      socket.addEventListener("open", () => {
+        if (socket !== this.socket || gen !== this.connectionGeneration || this.disposed) {
+          fail(new OpenCloudError("Realtime socket replaced", { code: "SUBSCRIPTION_CLOSED", surface: "realtime" }));
+          return;
+        }
+        void this.sendCommandOnSocket(socket, { connect: { token: tokenInfo.token } })
+          .then((reply) => {
+            if (reply.error) {
+              const err = reply.error as { message?: unknown };
+              this.safeCloseSocket(socket, 4001, "connect denied");
+              fail(
+                new OpenCloudError(
+                  typeof err.message === "string" ? err.message : "Realtime connect denied",
+                  { code: "AUTH_REQUIRED", surface: "realtime", status: 401 },
+                ),
+              );
+              return;
+            }
+            if (socket !== this.socket || gen !== this.connectionGeneration || this.disposed) {
+              fail(new OpenCloudError("Realtime socket closed", { code: "SUBSCRIPTION_CLOSED", surface: "realtime" }));
+              return;
+            }
+            settled = true;
+            if (this.cancelHandshake === fail) this.cancelHandshake = undefined;
+            this.socketConnected = true;
+            this.reconnectAttempt = 0;
+            this.scheduleRefresh(tokenInfo);
+            resolve();
+          })
+          .catch(fail);
+      });
+      socket.addEventListener("message", (event) => {
+        if (gen !== this.connectionGeneration) return;
+        this.handleMessage(socket, event.data);
+      });
+      socket.addEventListener("error", () => {
+        if (socket === this.socket && gen === this.connectionGeneration) {
+          this.safeCloseSocket(socket, 1000, "socket error");
+        }
+      });
+      socket.addEventListener("close", () => {
+        if (socket !== this.socket || gen !== this.connectionGeneration) return;
+        this.socket = undefined;
+        this.socketConnected = false;
+        this.connectPromise = undefined;
+        this.stopRefreshTimer();
+        if (this.resubscribeTimer !== undefined) {
+          clearTimeout(this.resubscribeTimer);
+          this.resubscribeTimer = undefined;
+        }
+        for (const entry of this.topics.values()) {
+          entry.subscribed = false;
+          entry.subscribePromise = undefined;
+          entry.bufferedPushes.length = 0;
+        }
+        const closeErr = new OpenCloudError("Realtime connection closed", {
+          code: "CONNECTION_CLOSED",
+          surface: "realtime",
+          retryable: true,
+        });
+        this.rejectAllPending(closeErr);
+        fail(closeErr);
+        if (!this.disposed && this.topics.size > 0) {
+          this.scheduleReconnect();
+        } else {
+          this.setState("disconnected");
+        }
+      });
+    });
+  }
+
+  private async ensureTopicSubscribed(entry: RealtimeTopicEntry): Promise<void> {
+    await this.ensureConnected(false);
+    if (this.topics.get(entry.topic) !== entry) {
+      throw new OpenCloudError("OpenCloud Realtime subscription is closed", {
+        code: "SUBSCRIPTION_CLOSED",
+        surface: "realtime",
+      });
+    }
+    if (entry.subscribed) return;
+    if (!entry.subscribePromise) {
+      const wasRecovering = Boolean(entry.epoch && entry.offset !== undefined);
+      const subPayload: Record<string, unknown> = { channel: entry.channel };
+      if (wasRecovering) {
+        subPayload.recover = true;
+        subPayload.epoch = entry.epoch;
+        subPayload.offset = entry.offset;
+      }
+      entry.subscribePromise = this.sendCommand({ subscribe: subPayload })
+        .then((reply) => {
+          if (reply.error) {
+            const err = reply.error as { message?: unknown; temporary?: unknown };
+            throw new OpenCloudError(
+              typeof err.message === "string" ? err.message : "Realtime subscribe denied",
+              {
+                code: "REALTIME_SUBSCRIBE_DENIED",
+                surface: "realtime",
+                status: err.temporary === true ? 503 : 403,
+                retryable: err.temporary === true,
+              },
+            );
+          }
+          if (this.topics.get(entry.topic) !== entry) {
+            void this.sendCommand({ unsubscribe: { channel: entry.channel } }).catch(() => {});
+            return;
+          }
+          const sub = (reply.subscribe ?? {}) as {
+            epoch?: string;
+            offset?: number;
+            recovered?: boolean;
+            publications?: Array<{ offset?: number; data?: { event?: unknown; payload?: unknown } }>;
+          };
+          const previousEpoch = entry.epoch;
+          const nextEpoch = typeof sub.epoch === "string" ? sub.epoch : undefined;
+          const epochChanged =
+            previousEpoch !== undefined && nextEpoch !== undefined && nextEpoch !== previousEpoch;
+          const nextOffset =
+            typeof sub.offset === "number"
+              ? sub.offset
+              : nextEpoch !== undefined
+                ? 0
+                : undefined;
+          const recoveryFailed = wasRecovering && sub.recovered !== true;
+          if (nextEpoch !== undefined) entry.epoch = nextEpoch;
+          if (nextOffset !== undefined) entry.offset = nextOffset;
+          if (epochChanged || (recoveryFailed && nextEpoch === undefined)) {
+            entry.lastSeenOffset = undefined;
+          }
+          entry.subscribed = true;
+          if (recoveryFailed) {
+            for (const reg of entry.handlers) reg.onRecoveryGap?.();
+          }
+          const hasPublications = Array.isArray(sub.publications) && sub.publications.length > 0;
+          if (hasPublications) {
+            for (const pub of sub.publications!) {
+              this.deliverPublication(entry, pub);
+            }
+          } else if (nextOffset !== undefined) {
+            entry.lastSeenOffset = nextOffset;
+            entry.offset = nextOffset;
+          }
+          if (entry.bufferedPushes.length > 0) {
+            const queued = entry.bufferedPushes.splice(0);
+            for (const pub of queued) {
+              this.deliverPublication(entry, pub);
+            }
+          }
+          if (this.socketConnected && this.allTopicsSubscribed()) {
+            this.resubscribeAttempt = 0;
+            this.setState("connected");
+          }
+        })
+        .finally(() => {
+          entry.bufferedPushes.length = 0;
+          entry.subscribePromise = undefined;
+        });
+    }
+    return entry.subscribePromise;
+  }
+
+  private deliverPublication(
+    entry: RealtimeTopicEntry,
+    pub: { offset?: number; data?: { event?: unknown; payload?: unknown } },
+  ): void {
+    if (typeof pub.offset === "number") {
+      if (entry.lastSeenOffset !== undefined && pub.offset <= entry.lastSeenOffset) {
+        return;
+      }
+      entry.lastSeenOffset = pub.offset;
+      entry.offset = pub.offset;
+    }
+    const eventName = pub.data?.event;
+    if (typeof eventName !== "string") return;
+    const msg: OpenCloudRealtimeMessage = {
+      event: eventName,
+      payload: pub.data?.payload ?? null,
+    };
+    for (const reg of entry.handlers) reg.fn(msg);
+  }
+
+  private handleMessage(socket: WebSocket, source: unknown): void {
+    if (socket !== this.socket) return;
+    const text =
+      typeof source === "string"
+        ? source
+        : source instanceof ArrayBuffer
+          ? new TextDecoder().decode(source)
+          : String(source);
+    const lines = text.split("\n");
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (Object.keys(msg).length === 0) {
+        if (socket.readyState === 1) socket.send("{}");
+        continue;
+      }
+      if (typeof msg.id === "number") {
+        const waiter = this.pending.get(msg.id);
+        if (waiter) {
+          this.pending.delete(msg.id);
+          clearTimeout(waiter.timer);
+          waiter.resolve(msg);
+        }
+        continue;
+      }
+      const push = msg.push as
+        | {
+            channel?: string;
+            pub?: { offset?: number; data?: { event?: unknown; payload?: unknown } };
+            join?: { info?: unknown };
+            leave?: { info?: unknown };
+          }
+        | undefined;
+      if (!push?.channel) continue;
+      const topic = this.channelToTopic.get(push.channel);
+      if (!topic) continue;
+      const entry = this.topics.get(topic);
+      if (!entry) continue;
+      if (push.pub) {
+        if (!entry.subscribed && entry.subscribePromise !== undefined) {
+          entry.bufferedPushes.push(push.pub);
+        } else {
+          this.deliverPublication(entry, push.pub);
+        }
+      } else if (push.join) {
+        const client = parseRealtimePresenceClient(push.join.info);
+        if (client) {
+          for (const h of entry.presenceHandlers) h({ type: "join", client });
+        }
+      } else if (push.leave) {
+        const client = parseRealtimePresenceClient(push.leave.info);
+        if (client) {
+          for (const h of entry.presenceHandlers) h({ type: "leave", client });
+        }
+      }
+    }
+  }
+
+  private sendCommand(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.socket || !this.socketConnected || this.socket.readyState !== 1) {
+      return Promise.reject(
+        new OpenCloudError("Realtime socket is not connected", {
+          code: "CONNECTION_CLOSED",
+          surface: "realtime",
+          retryable: true,
+        }),
+      );
+    }
+    return this.sendCommandOnSocket(this.socket, payload);
+  }
+
+  private sendCommandOnSocket(
+    socket: WebSocket,
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const id = ++this.nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(
+          new OpenCloudError("Realtime command timed out", {
+            code: "TIMEOUT",
+            surface: "realtime",
+            retryable: true,
+          }),
+        );
+      }, REALTIME_COMMAND_TIMEOUT_MS);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        socket.send(JSON.stringify({ id, ...payload }));
+      } catch (error) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(error);
+      }
+    });
+  }
+
+  private scheduleRefresh(tokenInfo: RealtimeTokenResponse): void {
+    this.stopRefreshTimer();
+    const delay = Math.max(1_000, Date.parse(tokenInfo.refreshAfter) - Date.now());
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      void this.refreshConnectionToken();
+    }, delay);
+  }
+
+  private refreshConnectionToken(): Promise<void> {
+    if (this.disposed || !this.socketConnected || this.topics.size === 0) {
+      return Promise.resolve();
+    }
+    if (this.refreshPromise) return this.refreshPromise;
+    this.refreshPromise = (async () => {
+      try {
+        const nextToken = await this.fetchToken(this.lastToken?.token);
+        if (this.disposed || !this.socketConnected) return;
+        const reply = await this.sendCommand({ refresh: { token: nextToken.token } });
+        if (reply.error) {
+          this.stopRefreshTimer();
+          if (this.socket) this.safeCloseSocket(this.socket, 4001, "refresh denied");
+          return;
+        }
+        this.scheduleRefresh(nextToken);
+      } catch (error) {
+        if (
+          error instanceof OpenCloudError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          this.stopRefreshTimer();
+          if (this.socket) this.safeCloseSocket(this.socket, 4001, "refresh denied");
+          return;
+        }
+        // Retry shortly via reconnect if socket closes or refresh fails transiently.
+        if (!this.disposed && this.socketConnected && this.topics.size > 0) {
+          this.refreshTimer = setTimeout(() => {
+            this.refreshTimer = undefined;
+            void this.refreshConnectionToken();
+          }, 2_000);
+        }
+      } finally {
+        this.refreshPromise = undefined;
+      }
+    })();
+    return this.refreshPromise;
+  }
+
+  private allTopicsSubscribed(): boolean {
+    for (const entry of this.topics.values()) {
+      if (!entry.subscribed) return false;
+    }
+    return true;
+  }
+
+  private async restoreSubscriptions(): Promise<void> {
+    if (this.disposed || !this.socketConnected || this.topics.size === 0) return;
+    let hadTransientFailure = false;
+    for (const entry of [...this.topics.values()]) {
+      if (entry.subscribed || this.topics.get(entry.topic) !== entry) continue;
+      try {
+        await this.ensureTopicSubscribed(entry);
+      } catch (error) {
+        if (
+          error instanceof OpenCloudError &&
+          error.code === "REALTIME_SUBSCRIBE_DENIED" &&
+          !error.retryable
+        ) {
+          const handlers = [...entry.handlers];
+          this.topics.delete(entry.topic);
+          this.channelToTopic.delete(entry.channel);
+          for (const reg of handlers) {
+            reg.onStateChange?.("disconnected");
+            reg.onRecoveryGap?.();
+          }
+        } else {
+          hadTransientFailure = true;
+        }
+      }
+    }
+    if (this.disposed || !this.socketConnected) return;
+    if (this.topics.size === 0) {
+      this.cleanupDisconnectedSocketIfEmpty();
+      return;
+    }
+    if (hadTransientFailure || !this.allTopicsSubscribed()) {
+      this.setState("reconnecting");
+      this.scheduleResubscribe();
+    } else {
+      this.resubscribeAttempt = 0;
+      this.setState("connected");
+    }
+  }
+
+  private cleanupDisconnectedSocketIfEmpty(): void {
+    if (this.topics.size > 0) return;
+    this.clearTimers();
+    this.socketConnected = false;
+    this.connectPromise = undefined;
+    if (this.socket) {
+      const ws = this.socket;
+      this.socket = undefined;
+      ws.close(1000, "no active subscriptions");
+    }
+    this.setState("disconnected");
+  }
+
+  private scheduleResubscribe(): void {
+    if (this.disposed || this.resubscribeTimer || !this.socketConnected || this.topics.size === 0) return;
+    const base = Math.min(10_000, 500 * 2 ** this.resubscribeAttempt);
+    const jitter = Math.floor(Math.random() * Math.min(500, base * 0.25));
+    this.resubscribeAttempt += 1;
+    this.resubscribeTimer = setTimeout(() => {
+      this.resubscribeTimer = undefined;
+      void this.restoreSubscriptions();
+    }, base + jitter);
+  }
+
+  private scheduleReconnect(): void {
+    if (this.disposed || this.reconnectTimer || this.topics.size === 0) return;
+    this.setState("reconnecting");
+    const base = Math.min(10_000, 500 * 2 ** this.reconnectAttempt);
+    const jitter = Math.floor(Math.random() * Math.min(500, base * 0.25));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.disposed || this.topics.size === 0) return;
+      void this.ensureConnected(true)
+        .then(() => this.restoreSubscriptions())
+        .catch(() => {
+          this.scheduleReconnect();
+        });
+    }, base + jitter);
+  }
+
+  private rejectAllPending(error: unknown): void {
+    for (const [, waiter] of this.pending) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    this.pending.clear();
+  }
+
+  private stopRefreshTimer(): void {
+    if (this.refreshTimer !== undefined) clearTimeout(this.refreshTimer);
+    this.refreshTimer = undefined;
+  }
+
+  private clearTimers(): void {
+    this.stopRefreshTimer();
+    if (this.reconnectTimer !== undefined) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    if (this.resubscribeTimer !== undefined) clearTimeout(this.resubscribeTimer);
+    this.resubscribeTimer = undefined;
   }
 
   private installLifecycle(): void {
     if (this.lifecycleInstalled || typeof globalThis.addEventListener !== "function") return;
     this.lifecycleInstalled = true;
     globalThis.addEventListener("pagehide", () => this.dispose(), { once: true });
+    if (typeof globalThis.document?.addEventListener === "function") {
+      globalThis.document.addEventListener("visibilitychange", () => {
+        if (this.disposed || this.topics.size === 0) return;
+        if (globalThis.document.visibilityState !== "visible") return;
+        if (!this.socketConnected) {
+          if (this.reconnectTimer !== undefined) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = undefined;
+          }
+          void this.ensureConnected(true)
+            .then(() => this.restoreSubscriptions())
+            .catch(() => this.scheduleReconnect());
+        } else if (
+          this.lastToken &&
+          Date.now() >= Date.parse(this.lastToken.refreshAfter)
+        ) {
+          void this.refreshConnectionToken();
+        }
+      });
+    }
   }
 }
 

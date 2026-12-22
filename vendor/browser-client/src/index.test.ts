@@ -34,7 +34,7 @@ const runtimeConfig = {
   environment: "production",
   sdk: {
     package: "@opencloud/js",
-    version: "2.9.0",
+    version: "2.10.0",
     module: "/_opencloud/sdk.js",
     types: "/_opencloud/sdk.d.ts",
     docs: "https://docs.opencloud.ai/sdk/javascript/",
@@ -106,13 +106,32 @@ function standardFetch(
     }
     const result = await handler?.(url, init);
     if (result) return result;
+    if (url.pathname === "/_opencloud/realtime/token") {
+      return json({
+        token: "cf-jwt-1",
+        expiresAt: new Date(Date.now() + 20_000).toISOString(),
+        refreshAfter: new Date(Date.now() + 10_000).toISOString(),
+        websocketPath: "/_opencloud/realtime/connection/websocket",
+        appId,
+        environment: "production",
+      });
+    }
+    if (url.pathname === "/_opencloud/realtime/publish" && init.method === "POST") {
+      return json({ accepted: true }, { status: 202 });
+    }
     throw new Error(`Unexpected request ${init.method ?? "GET"} ${url}`);
   });
 }
 
 class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
+  static nextSubscribeReply: (
+    channel: string,
+    payload: Record<string, unknown>,
+  ) => Record<string, unknown> = () => ({ epoch: "e1", offset: 0, recoverable: true });
+  static nextPresenceClients: Record<string, Record<string, unknown>> = {};
   readonly sent: Record<string, unknown>[] = [];
+  readonly rawSent: string[] = [];
   readonly url: string;
   readyState = 0;
   private readonly listeners = new Map<string, Set<(event: never) => void>>();
@@ -133,31 +152,83 @@ class FakeWebSocket {
   }
 
   send(source: string): void {
+    this.rawSent.push(source);
     const message = JSON.parse(source) as Record<string, unknown>;
     this.sent.push(message);
-    if (message.event === "phx_join") {
+    if (message.connect) {
+      queueMicrotask(() => {
+        this.emit("message", {
+          data: JSON.stringify({ id: message.id, connect: { client: "c1" } }),
+        });
+      });
+    } else if (message.subscribe) {
+      const sub = message.subscribe as Record<string, unknown>;
+      const reply = FakeWebSocket.nextSubscribeReply(String(sub.channel), sub);
+      queueMicrotask(() => {
+        this.emit("message", {
+          data: JSON.stringify({ id: message.id, subscribe: reply }),
+        });
+      });
+    } else if (message.refresh) {
+      queueMicrotask(() => {
+        this.emit("message", {
+          data: JSON.stringify({ id: message.id, refresh: { expires: true, ttl: 20 } }),
+        });
+      });
+    } else if (message.presence) {
       queueMicrotask(() => {
         this.emit("message", {
           data: JSON.stringify({
-            event: "phx_reply",
-            ref: message.ref,
-            payload: { status: "ok" },
+            id: message.id,
+            presence: { presence: FakeWebSocket.nextPresenceClients },
           }),
+        });
+      });
+    } else if (message.unsubscribe) {
+      queueMicrotask(() => {
+        this.emit("message", {
+          data: JSON.stringify({ id: message.id, unsubscribe: {} }),
         });
       });
     }
   }
 
-  broadcast(event: string, payload: unknown): void {
+  pushPub(channel: string, event: string, payload: unknown, offset?: number): void {
     this.emit("message", {
       data: JSON.stringify({
-        event: "broadcast",
-        payload: { event, payload },
+        push: {
+          channel,
+          pub: {
+            ...(offset !== undefined ? { offset } : {}),
+            data: { event, payload },
+          },
+        },
       }),
     });
   }
 
-  serverEvent(event: string): void { this.emit("message", { data: JSON.stringify({ event }) }); }
+  pushNdjson(frames: Record<string, unknown>[]): void {
+    this.emit("message", {
+      data: frames.map((f) => JSON.stringify(f)).join("\n"),
+    });
+  }
+
+  pushPing(): void {
+    this.emit("message", { data: "{}" });
+  }
+
+  pushJoin(channel: string, info: Record<string, unknown>): void {
+    this.emit("message", { data: JSON.stringify({ push: { channel, join: { info } } }) });
+  }
+
+  pushLeave(channel: string, info: Record<string, unknown>): void {
+    this.emit("message", { data: JSON.stringify({ push: { channel, leave: { info } } }) });
+  }
+
+  serverClose(): void {
+    this.readyState = 3;
+    this.emit("close", {});
+  }
 
   close(): void {
     if (this.readyState === 3) return;
@@ -176,6 +247,8 @@ beforeEach(() => {
   opencloud.dispose();
   vi.stubGlobal("location", { origin });
   FakeWebSocket.instances = [];
+  FakeWebSocket.nextSubscribeReply = () => ({ epoch: "e1", offset: 0, recoverable: true });
+  FakeWebSocket.nextPresenceClients = {};
 });
 
 afterEach(() => {
@@ -218,7 +291,7 @@ describe("@opencloud/js v2", () => {
       OPENCLOUD_APP_ID: appId,
       OPENCLOUD_ENVIRONMENT: "production",
       OPENCLOUD_SCHEMA: "app_test",
-      OPENCLOUD_SDK_VERSION: "2.9.0",
+      OPENCLOUD_SDK_VERSION: "2.10.0",
       OPENCLOUD_DEPLOYMENT_VERSION: "release-7",
       SUPABASE_URL: "https://platform.test",
       SUPABASE_ANON_KEY: "synthetic-anon",
@@ -282,7 +355,7 @@ describe("@opencloud/js v2", () => {
   });
 
   it("exports one stable singleton contract without legacy factories or raw namespaces", () => {
-    expect(OPEN_CLOUD_SDK_VERSION).toBe("2.9.0");
+    expect(OPEN_CLOUD_SDK_VERSION).toBe("2.10.0");
     expect("OPEN_CLOUD_JS_VERSION" in sdk).toBe(false);
     expect(opencloud).toMatchObject({
       app: { info: expect.any(Function) },
@@ -929,52 +1002,491 @@ describe("@opencloud/js v2", () => {
     });
   });
 
-  it("subscribes and publishes on one managed private channel, then closes on unsubscribe", async () => {
-    standardFetch();
+  it("multiplexes topics over one Centrifugo WS, publishes via HTTP, answers pings, parses NDJSON, and closes on last unsubscribe", async () => {
+    const fetchMock = standardFetch();
     vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
-    const messages: unknown[] = [];
+    const taskMessages: unknown[] = [];
+    const cursorMessages: unknown[] = [];
 
-    const unsubscribe = await opencloud.realtime.subscribe("tasks", (message) => {
-      messages.push(message);
+    const unsubTasks = await opencloud.realtime.subscribe("tasks", (message) => {
+      taskMessages.push(message);
+    });
+    const unsubCursors = await opencloud.realtime.subscribe("cursors", (message) => {
+      cursorMessages.push(message);
     });
     await opencloud.realtime.publish("tasks", "changed", { id: "task-1" });
-    const socket = FakeWebSocket.instances[0]!;
-    socket.broadcast("changed", { id: "task-2" });
+    await opencloud.realtime.publish("cursors", "move", { x: 10 }, { ephemeral: true });
 
     expect(FakeWebSocket.instances).toHaveLength(1);
-    expect(socket.url).toContain("wss://tasks.opencloud.test/realtime/v1/websocket");
-    expect(new URL(socket.url).searchParams.has("apikey")).toBe(false);
-    expect(socket.sent[0]).toMatchObject({
-      topic: `realtime:app:${appId}:tasks`,
-      event: "phx_join",
-      payload: { access_token: "private-access-token" },
+    const socket = FakeWebSocket.instances[0]!;
+    expect(socket.url).toBe("wss://tasks.opencloud.test/_opencloud/realtime/connection/websocket");
+    expect(socket.sent[0]).toMatchObject({ connect: { token: "cf-jwt-1" } });
+    expect(socket.sent[1]).toMatchObject({ subscribe: { channel: `app_prod:${appId}:tasks` } });
+    expect(socket.sent[2]).toMatchObject({ subscribe: { channel: `app_prod:${appId}:cursors` } });
+
+    const publishCalls = fetchMock.mock.calls.filter(
+      ([u]) => new URL(String(u)).pathname === "/_opencloud/realtime/publish",
+    );
+    expect(publishCalls).toHaveLength(2);
+    expect(JSON.parse(String(publishCalls[0]![1]?.body))).toEqual({
+      topic: "tasks",
+      event: "changed",
+      payload: { id: "task-1" },
     });
-    expect(socket.sent[1]).toMatchObject({
-      event: "broadcast",
-      payload: { event: "changed", payload: { id: "task-1" } },
+    expect(JSON.parse(String(publishCalls[1]![1]?.body))).toEqual({
+      topic: "cursors",
+      event: "move",
+      payload: { x: 10 },
+      ephemeral: true,
     });
-    expect(messages).toEqual([{ event: "changed", payload: { id: "task-2" } }]);
-    unsubscribe();
+
+    socket.pushPing();
+    expect(socket.rawSent.at(-1)).toBe("{}");
+
+    socket.pushNdjson([
+      { push: { channel: `app_prod:${appId}:tasks`, pub: { offset: 1, data: { event: "changed", payload: { id: "task-2" } } } } },
+      { push: { channel: `app_prod:${appId}:tasks`, pub: { offset: 1, data: { event: "changed", payload: { id: "dup" } } } } },
+      { push: { channel: `app_prod:${appId}:cursors`, pub: { data: { event: "move", payload: { x: 20 } } } } },
+    ]);
+    expect(taskMessages).toEqual([{ event: "changed", payload: { id: "task-2" } }]);
+    expect(cursorMessages).toEqual([{ event: "move", payload: { x: 20 } }]);
+
+    unsubTasks();
+    expect(socket.readyState).toBe(1);
+    unsubCursors();
     expect(socket.readyState).toBe(3);
   });
 
-  it.each(["phx_close", "phx_error"])("reconnects a custom-origin channel after %s and refreshes only that origin", async event => {
+  it("refreshes in-band without reconnecting, recovers missed offsets, suppresses duplicates, and calls onRecoveryGap", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const customOrigin = "https://customer.example";
     vi.stubGlobal("location", { origin: customOrigin });
-    const fetchMock = standardFetch();
+    let tokenSeq = 0;
+    const fetchMock = standardFetch((url) => {
+      if (url.pathname === "/_opencloud/realtime/token") {
+        tokenSeq += 1;
+        return json({
+          token: `cf-jwt-${tokenSeq}`,
+          expiresAt: new Date(Date.now() + 20_000).toISOString(),
+          refreshAfter: new Date(Date.now() + 10_000).toISOString(),
+          websocketPath: "/_opencloud/realtime/connection/websocket",
+          appId,
+          environment: "production",
+        });
+      }
+      return undefined;
+    });
     vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
-    const unsubscribe = await opencloud.realtime.subscribe("tasks", () => {});
+    const messages: unknown[] = [];
+    let gapCount = 0;
+    const unsubscribe = await opencloud.realtime.subscribe(
+      "tasks",
+      (msg) => messages.push(msg),
+      { onRecoveryGap: () => { gapCount += 1; } },
+    );
     const first = FakeWebSocket.instances[0]!;
-    first.serverEvent(event);
-    expect(first.readyState).toBe(3);
-    await vi.advanceTimersByTimeAsync(500);
+    first.pushPub(`app_prod:${appId}:tasks`, "changed", { seq: 1 }, 1);
+
+    // Advance past refreshAfter -> single in-band refresh on same socket
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(first.sent.some((m) => (m.refresh as { token?: string } | undefined)?.token === "cf-jwt-2")).toBe(true);
+
+    // Unexpected close -> reconnect with recover: true, epoch, offset
+    FakeWebSocket.nextSubscribeReply = (_ch, sub) => {
+      expect(sub).toMatchObject({ recover: true, epoch: "e1", offset: 1 });
+      return {
+        epoch: "e1",
+        offset: 2,
+        recoverable: true,
+        recovered: false,
+        publications: [
+          { offset: 1, data: { event: "changed", payload: { seq: 1 } } },
+          { offset: 2, data: { event: "changed", payload: { seq: 2 } } },
+        ],
+      };
+    };
+    first.serverClose();
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(FakeWebSocket.instances).toHaveLength(2);
-    expect(FakeWebSocket.instances[1]!.url).toBe("wss://customer.example/realtime/v1/websocket?vsn=1.0.0");
-    const calls = fetchMock.mock.calls.map(([url]) => new URL(String(url)));
-    expect(calls.every(url => url.origin === customOrigin)).toBe(true);
-    expect(calls.filter(url => url.pathname === "/_opencloud/session")).toHaveLength(2);
+    expect(FakeWebSocket.instances[1]!.url).toBe("wss://customer.example/_opencloud/realtime/connection/websocket");
+    expect(gapCount).toBe(1);
+    expect(messages).toEqual([
+      { event: "changed", payload: { seq: 1 } },
+      { event: "changed", payload: { seq: 2 } },
+    ]);
+    const calls = fetchMock.mock.calls.map(([u]) => new URL(String(u)));
+    expect(calls.every((u) => u.origin === customOrigin)).toBe(true);
     unsubscribe();
+  });
+
+  it("queries presence and delivers join/leave events", async () => {
+    standardFetch();
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    FakeWebSocket.nextPresenceClients = {
+      c1: { client: "c1", user: `app:${appId}:u:1`, conn_info: { actorId: "u1", displayName: "Ada" } },
+    };
+    const events: unknown[] = [];
+    const unsubscribe = await opencloud.realtime.subscribePresence("tasks", (ev) => events.push(ev));
+    const clients = await opencloud.realtime.presence("tasks");
+    expect(clients).toEqual([
+      { clientId: "c1", userId: `app:${appId}:u:1`, info: { actorId: "u1", displayName: "Ada" } },
+    ]);
+    const socket = FakeWebSocket.instances[0]!;
+    socket.pushJoin(`app_prod:${appId}:tasks`, { client: "c2", user: `app:${appId}:u:2`, conn_info: { actorId: "u2" } });
+    socket.pushLeave(`app_prod:${appId}:tasks`, { client: "c2", user: `app:${appId}:u:2` });
+    expect(events).toEqual([
+      { type: "join", client: { clientId: "c2", userId: `app:${appId}:u:2`, info: { actorId: "u2" } } },
+      { type: "leave", client: { clientId: "c2", userId: `app:${appId}:u:2` } },
+    ]);
+    unsubscribe();
+  });
+
+  it("treats omitted recovered/offset on epoch change as a recovery gap and delivers new epoch offset 1", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    standardFetch();
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    FakeWebSocket.nextSubscribeReply = () => ({ epoch: "e1", offset: 0, recoverable: true });
+    const messages: unknown[] = [];
+    let gaps = 0;
+    const unsub = await opencloud.realtime.subscribe("tasks", (m) => messages.push(m), {
+      onRecoveryGap: () => { gaps += 1; },
+    });
+    const first = FakeWebSocket.instances[0]!;
+    first.pushPub(`app_prod:${appId}:tasks`, "old", { n: 8 }, 8);
+
+    // Wire-shaped Centrifugo v6 JSON omits false/zero fields: recovered=false and offset=0 are omitted.
+    FakeWebSocket.nextSubscribeReply = () => ({ epoch: "e2", recoverable: true });
+    first.serverClose();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const second = FakeWebSocket.instances[1]!;
+    second.pushPub(`app_prod:${appId}:tasks`, "new", { n: 1 }, 1);
+    expect(gaps).toBe(1);
+    expect(messages).toEqual([
+      { event: "old", payload: { n: 8 } },
+      { event: "new", payload: { n: 1 } },
+    ]);
+    unsub();
+  });
+
+  it("deduplicates concurrent subscribe and subscribePresence calls to the same topic", async () => {
+    standardFetch();
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    const msgsA: unknown[] = [];
+    const msgsB: unknown[] = [];
+    const presence: unknown[] = [];
+    const [unsubA, unsubB, unsubP] = await Promise.all([
+      opencloud.realtime.subscribe("room", (m) => msgsA.push(m)),
+      opencloud.realtime.subscribe("room", (m) => msgsB.push(m)),
+      opencloud.realtime.subscribePresence("room", (e) => presence.push(e)),
+    ]);
+    const socket = FakeWebSocket.instances[0]!;
+    const subCommands = socket.sent.filter((m) => "subscribe" in m);
+    expect(subCommands).toHaveLength(1);
+    socket.pushPub(`app_prod:${appId}:room`, "hello", { ok: true }, 1);
+    expect(msgsA).toEqual([{ event: "hello", payload: { ok: true } }]);
+    expect(msgsB).toEqual([{ event: "hello", payload: { ok: true } }]);
+    unsubA();
+    unsubB();
+    unsubP();
+  });
+
+  it("clears connectPromise on early unsubscribe during token fetch so later subscribes succeed", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let tokenStartedResolve!: () => void;
+    const tokenStarted = new Promise<void>((resolve) => {
+      tokenStartedResolve = resolve;
+    });
+    let releaseToken!: () => void;
+    let calls = 0;
+    standardFetch((url) => {
+      if (url.pathname === "/_opencloud/realtime/token") {
+        calls += 1;
+        if (calls === 2) {
+          tokenStartedResolve();
+          return new Promise<Response>((resolve) => {
+            releaseToken = () =>
+              resolve(
+                json({
+                  token: "cf-jwt-2",
+                  expiresAt: new Date(Date.now() + 20_000).toISOString(),
+                  refreshAfter: new Date(Date.now() + 10_000).toISOString(),
+                  websocketPath: "/_opencloud/realtime/connection/websocket",
+                  appId,
+                  environment: "production",
+                }),
+              );
+          });
+        }
+      }
+      return undefined;
+    });
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    const unsub1 = await opencloud.realtime.subscribe("tasks", () => {});
+    FakeWebSocket.instances[0]!.serverClose();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await tokenStarted;
+
+    // Unsubscribe while reconnect token fetch is in flight (without calling dispose)
+    unsub1();
+    releaseToken();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const messages: unknown[] = [];
+    const unsub2 = await opencloud.realtime.subscribe("tasks", (m) => messages.push(m));
+    FakeWebSocket.instances.at(-1)!.pushPub(`app_prod:${appId}:tasks`, "ok", { n: 1 }, 1);
+    expect(messages).toEqual([{ event: "ok", payload: { n: 1 } }]);
+    unsub2();
+  });
+
+  it("retries transient resubscribe failures before emitting connected, and disconnects permanently denied topics", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    standardFetch();
+    class ErrorAwareWs extends FakeWebSocket {
+      override send(source: string): void {
+        const message = JSON.parse(source) as Record<string, unknown>;
+        if (message.subscribe) {
+          this.rawSent.push(source);
+          this.sent.push(message);
+          const sub = message.subscribe as Record<string, unknown>;
+          const reply = FakeWebSocket.nextSubscribeReply(String(sub.channel), sub);
+          queueMicrotask(() => {
+            if ("error" in reply) {
+              this.emit("message", { data: JSON.stringify({ id: message.id, error: reply.error }) });
+            } else {
+              this.emit("message", { data: JSON.stringify({ id: message.id, subscribe: reply }) });
+            }
+          });
+          return;
+        }
+        super.send(source);
+      }
+    }
+    vi.stubGlobal("WebSocket", ErrorAwareWs as unknown as typeof WebSocket);
+    const states: string[] = [];
+    const messages: unknown[] = [];
+    FakeWebSocket.nextSubscribeReply = () => ({ epoch: "e1", offset: 0, recoverable: true });
+    const unsub = await opencloud.realtime.subscribe("tasks", (m) => messages.push(m), {
+      onStateChange: (s) => states.push(s),
+    });
+    expect(states.at(-1)).toBe("connected");
+
+    // Reconnect hits transient error first, then recovers on retry
+    let attempts = 0;
+    FakeWebSocket.nextSubscribeReply = () => {
+      attempts += 1;
+      if (attempts === 1) return { error: { code: 100, message: "internal", temporary: true } };
+      return { epoch: "e1", offset: 1, recoverable: true, recovered: true };
+    };
+    FakeWebSocket.instances[0]!.serverClose();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(states.at(-1)).toBe("reconnecting");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(attempts).toBe(2);
+    expect(states.at(-1)).toBe("connected");
+    FakeWebSocket.instances[1]!.pushPub(`app_prod:${appId}:tasks`, "after-retry", { ok: true }, 2);
+    expect(messages).toEqual([{ event: "after-retry", payload: { ok: true } }]);
+
+    // Permanent denial removes topic and reports disconnected without retry loop
+    FakeWebSocket.nextSubscribeReply = () => ({ error: { code: 103, message: "permission denied" } });
+    FakeWebSocket.instances[1]!.serverClose();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(states.at(-1)).toBe("disconnected");
+    unsub();
+  });
+
+  it("sends x-opencloud-realtime-continuation with the previous token on refresh", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const seenContinuations: Array<string | null> = [];
+    let seq = 0;
+    standardFetch((url, init) => {
+      if (url.pathname === "/_opencloud/realtime/token") {
+        seq += 1;
+        seenContinuations.push(new Headers(init.headers).get("x-opencloud-realtime-continuation"));
+        return json({
+          token: `cf-jwt-${seq}`,
+          expiresAt: new Date(Date.now() + 20_000).toISOString(),
+          refreshAfter: new Date(Date.now() + 10_000).toISOString(),
+          websocketPath: "/_opencloud/realtime/connection/websocket",
+          appId,
+          environment: "production",
+        });
+      }
+      return undefined;
+    });
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    const unsub = await opencloud.realtime.subscribe("tasks", () => {});
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(seenContinuations).toEqual([null, "cf-jwt-1"]);
+    unsub();
+  });
+
+  it("emits initial connected once for a second topic subscribed on an already-connected socket", async () => {
+    standardFetch();
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    const alphaStates: string[] = [];
+    const alphaSecondStates: string[] = [];
+    const betaStates: string[] = [];
+    const unsubA = await opencloud.realtime.subscribe("alpha", () => {}, {
+      onStateChange: (s) => alphaStates.push(s),
+    });
+    const unsubA2 = await opencloud.realtime.subscribe("alpha", () => {}, {
+      onStateChange: (s) => alphaSecondStates.push(s),
+    });
+    const unsubB = await opencloud.realtime.subscribe("beta", () => {}, {
+      onStateChange: (s) => betaStates.push(s),
+    });
+    expect(alphaStates.filter((s) => s === "connected")).toHaveLength(1);
+    expect(alphaSecondStates.filter((s) => s === "connected")).toHaveLength(1);
+    expect(betaStates.filter((s) => s === "connected")).toHaveLength(1);
+    unsubB();
+    unsubA2();
+    unsubA();
+  });
+
+  it("delivers batched subscribe recovery publications before subsequent live pushes in the same frame", async () => {
+    class BatchRecoverySocket extends FakeWebSocket {
+      override send(raw: string): void {
+        const cmd = JSON.parse(raw) as { id: number; connect?: unknown; subscribe?: { recover?: boolean } };
+        this.sent.push(cmd);
+        if (cmd.connect) {
+          queueMicrotask(() => {
+            (this as unknown as { emit(t: string, e: unknown): void }).emit("message", {
+              data: JSON.stringify({ id: cmd.id, connect: { client: "c-batch" } }),
+            });
+          });
+          return;
+        }
+        if (cmd.subscribe) {
+          queueMicrotask(() => {
+            if (!cmd.subscribe?.recover) {
+              (this as unknown as { emit(t: string, e: unknown): void }).emit("message", {
+                data: JSON.stringify({ id: cmd.id, subscribe: { epoch: "ep-batch", offset: 1 } }),
+              });
+              return;
+            }
+            const channel = `app_prod:${appId}:batch-topic`;
+            (this as unknown as { emit(t: string, e: unknown): void }).emit("message", {
+              data: [
+                JSON.stringify({
+                  id: cmd.id,
+                  subscribe: {
+                    epoch: "ep-batch",
+                    offset: 2,
+                    recovered: true,
+                    publications: [{ offset: 2, data: { event: "missed", payload: { n: 2 } } }],
+                  },
+                }),
+                JSON.stringify({
+                  push: {
+                    channel,
+                    pub: { offset: 3, data: { event: "live", payload: { n: 3 } } },
+                  },
+                }),
+              ].join("\n"),
+            });
+          });
+        }
+      }
+    }
+    standardFetch();
+    vi.stubGlobal("WebSocket", BatchRecoverySocket as unknown as typeof WebSocket);
+    const received: Array<{ event: string; payload: unknown }> = [];
+    const unsub = await opencloud.realtime.subscribe("batch-topic", (msg) => received.push(msg));
+    FakeWebSocket.instances[0]!.serverClose();
+    await vi.waitFor(() => expect(received).toHaveLength(2), { timeout: 3_000 });
+    expect(received).toEqual([
+      { event: "missed", payload: { n: 2 } },
+      { event: "live", payload: { n: 3 } },
+    ]);
+    unsub();
+  });
+
+  it("rejects pending subscribe() immediately when dispose() runs during WebSocket handshake", async () => {
+    class HangingHandshakeSocket extends FakeWebSocket {
+      override addEventListener(type: string, cb: (...args: unknown[]) => void): void {
+        super.addEventListener(type, cb);
+      }
+      override send(): void {
+        // Never reply to connect/subscribe
+      }
+    }
+    // Override open event not firing until manually triggered
+    class ManualSocket {
+      readyState = 0;
+      private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+      constructor() {
+        HangingHandshakeSocket.instances.push(this as unknown as FakeWebSocket);
+      }
+      addEventListener(type: string, cb: (...args: unknown[]) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      send(): void {}
+      close(code?: number): void {
+        if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+          throw new DOMException("Invalid close code", "InvalidAccessError");
+        }
+        this.readyState = 3;
+      }
+    }
+    standardFetch();
+    vi.stubGlobal("WebSocket", ManualSocket as unknown as typeof WebSocket);
+    const pending = opencloud.realtime.subscribe("hanging", () => {});
+    await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+    opencloud.dispose();
+    await expect(pending).rejects.toMatchObject({ code: "SUBSCRIPTION_CLOSED" });
+  });
+
+  it("uses valid browser close codes on denied connect/refresh and stops retry loop on 401/403 refresh", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const closedCodes: number[] = [];
+    let denyRefreshHttp = false;
+    class StrictCloseSocket extends FakeWebSocket {
+      override close(code?: number): void {
+        if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+          throw new RangeError(`Invalid WebSocket close code: ${code}`);
+        }
+        if (code !== undefined) closedCodes.push(code);
+        super.close(code);
+      }
+    }
+    const continuations: Array<string | null> = [];
+    let tokenSeq = 0;
+    standardFetch((url, init) => {
+      if (url.pathname === "/_opencloud/realtime/token") {
+        continuations.push(new Headers(init.headers).get("x-opencloud-realtime-continuation"));
+        if (denyRefreshHttp) {
+          return json({ error: { code: "AUTH_REQUIRED", message: "revoked" } }, { status: 401 });
+        }
+        tokenSeq += 1;
+        return json({
+          token: `cf-jwt-${tokenSeq}`,
+          expiresAt: new Date(Date.now() + 20_000).toISOString(),
+          refreshAfter: new Date(Date.now() + 10_000).toISOString(),
+          websocketPath: "/_opencloud/realtime/connection/websocket",
+          appId,
+          environment: "production",
+        });
+      }
+      return undefined;
+    });
+    vi.stubGlobal("WebSocket", StrictCloseSocket as unknown as typeof WebSocket);
+    const unsub = await opencloud.realtime.subscribe("strict", () => {});
+    denyRefreshHttp = true;
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(closedCodes).toContain(4001);
+    expect(continuations[0]).toBeNull();
+    expect(continuations[1]).toBe("cf-jwt-1");
+
+    // Reconnect after close sends lastToken as continuation token
+    denyRefreshHttp = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(continuations.at(-1)).toBe("cf-jwt-1");
+    unsub();
   });
 
   it("fails locally when a declared capability is unavailable", async () => {

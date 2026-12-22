@@ -146,10 +146,10 @@ function isAppOwnedHealthPath(value: string): boolean {
 const digest = z.string().regex(/^[a-f0-9]{64}$/, "expected a SHA-256 digest");
 
 /** Exact immutable SDK artifacts installed by this platform release. */
-const INSTALLED_SDK_VERSIONS = ["2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.5.0", "2.6.0", "2.7.0", "2.8.0", "2.9.0"] as const;
+const INSTALLED_SDK_VERSIONS = ["2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.5.0", "2.6.0", "2.7.0", "2.8.0", "2.9.0", "2.10.0"] as const;
 
 export const sdkVersionSchema = z.enum(INSTALLED_SDK_VERSIONS, {
-  error: "expected an installed SDK version: 2.0.0, 2.1.0, 2.2.0, 2.3.0, 2.4.0, 2.5.0, 2.6.0, 2.7.0, 2.8.0, or 2.9.0",
+  error: "expected an installed SDK version: 2.0.0, 2.1.0, 2.2.0, 2.3.0, 2.4.0, 2.5.0, 2.6.0, 2.7.0, 2.8.0, 2.9.0, or 2.10.0",
 });
 
 /** The next occurrence of a manifest cron schedule after `after`. */
@@ -280,6 +280,7 @@ export const emailAddressSchema = z
         "email address names must be lowercase aliases",
       ),
     displayName: z.string().trim().min(1).max(120).optional(),
+    replyTo: z.string().trim().max(320).pipe(z.email()).optional(),
     function: z
       .string()
       .regex(/^[a-z][a-z0-9-]{0,62}$/)
@@ -432,6 +433,16 @@ export const openCloudManifestV2Schema = z
   })
   .strict();
 
+function normalizeV3RealtimeDefault<
+  T extends { realtime?: { publicAccess: "none" | "subscribe" } | undefined },
+>(manifest: T): T {
+  if (manifest.realtime && manifest.realtime.publicAccess === "none") {
+    const { realtime: _realtime, ...rest } = manifest;
+    return rest as T;
+  }
+  return manifest;
+}
+
 export const openCloudManifestV3Schema = z
   .object({
     schemaVersion: z.literal(3),
@@ -450,12 +461,19 @@ export const openCloudManifestV3Schema = z
       .optional(),
     routes: appRoutesSchema.optional(),
     storage: manifestStorageSchema.optional(),
+    realtime: z
+      .object({
+        publicAccess: z.enum(["none", "subscribe"]).default("none"),
+      })
+      .strict()
+      .optional(),
     provides: z
       .object({ integration: providedIntegrationSchema })
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .transform(normalizeV3RealtimeDefault);
 
 export const authoredOpenCloudManifestV3Schema = z
   .object({
@@ -475,12 +493,19 @@ export const authoredOpenCloudManifestV3Schema = z
       .optional(),
     routes: appRoutesSchema.optional(),
     storage: manifestStorageSchema.optional(),
+    realtime: z
+      .object({
+        publicAccess: z.enum(["none", "subscribe"]).default("none"),
+      })
+      .strict()
+      .optional(),
     provides: z
       .object({ integration: providedIntegrationSchema })
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .transform(normalizeV3RealtimeDefault);
 
 const rawOpenCloudManifestSchema = z.discriminatedUnion("schemaVersion", [
   openCloudManifestV2Schema,
@@ -589,6 +614,17 @@ function refineOpenCloudManifest(
     }
     if (manifest.data?.search.length && !sdkVersionAtLeast(manifest.runtime.sdk.version, "2.4.0")) {
       context.addIssue({ code: "custom", path: ["data", "search"], message: "Data search requires runtime SDK version 2.4.0" });
+    }
+    if (
+      manifest.schemaVersion === 3 &&
+      manifest.realtime?.publicAccess === "subscribe" &&
+      !sdkVersionAtLeast(manifest.runtime.sdk.version, "2.10.0")
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["realtime", "publicAccess"],
+        message: "Public Realtime subscribe access requires runtime SDK version 2.10.0 or later",
+      });
     }
     if (manifest.schemaVersion === 3 && manifest.routes) {
       manifest.routes.forEach((route, index) => {

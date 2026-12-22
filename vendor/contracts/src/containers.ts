@@ -185,10 +185,17 @@ const containerCommonBaseFields = {
   }).default({}),
   resources: containerResourcesSchema.prefault({}),
   startupTimeoutSeconds: z.number().int().min(1).max(300).default(120),
-  permissions: z.object({
-    functions: uniqueNames(computeNameSchema, 100).default([]),
-    metrics: uniqueNames(customMetricNameSchema, 20).default([]),
-  }).strict().prefault({}),
+  permissions: z
+    .object({
+      functions: uniqueNames(computeNameSchema, 100).default([]),
+      metrics: uniqueNames(customMetricNameSchema, 20).default([]),
+      realtime: z.boolean().optional(),
+    })
+    .strict()
+    .transform(({ realtime, ...rest }): { functions: string[]; metrics: string[]; realtime?: boolean } =>
+      realtime === true ? { ...rest, realtime: true } : rest,
+    )
+    .prefault({}),
   egress: z.enum(["internet-http", "none"]).default("internet-http"),
 };
 const containerCommonFields = {
@@ -290,6 +297,8 @@ export const containerServicePolicySchema = z.object({
   port: z.number().int().min(1024).max(65_535).default(8080),
   concurrency: computeServiceConcurrencySchema.default(null),
   requestTimeoutSeconds: z.number().int().min(1).max(3_600).default(60),
+  websocketIdleTimeoutSeconds: z.number().int().min(15).max(3_600).optional(),
+  websocketMaxDurationSeconds: z.number().int().min(60).max(86_400).optional(),
   drainTimeoutSeconds: z.number().int().min(0).max(300).default(30),
   scaling: z.object({
     minInstances: z.number().int().min(0).max(20).default(0),
@@ -758,20 +767,36 @@ const escapeRefusalHtml = (value: string) =>
  * The page a visitor's browser gets when a compute refusal answers a page of
  * an app's own site (a paused container frontend, say): a plain sentence for
  * the site's visitors, whether waiting helps, and the code and request ID for
- * support, with no platform branding, sign-in or "try again" controls. The
- * refusal's own message is written for the app's builder (it names
- * workloads and CLI commands), so it stays in the JSON body only. The gateway
- * and Control send the same page, with `computeRefusalPageHeaders`.
+ * support, with no platform branding, sign-in or "try again" controls.
+ * Retryable 5xx refusals include a pure-CSS spinner and 3 s meta refresh so
+ * the browser recovers automatically once the service is ready; paused and 429
+ * refusals stay static. The refusal's own message is written for the app's
+ * builder (it names workloads and CLI commands), so it stays in the JSON body
+ * only. The gateway and Control send the same page, with `computeRefusalPageHeaders`.
  */
 export function computeRefusalPage(
   error: Pick<ComputeError, "statusCode" | "code"> & { details?: { retryable?: boolean } },
   requestId: string,
 ): string {
-  const title = error.statusCode === 429 ? "This site is busy right now" : "This site isn't available right now";
-  const advice = error.statusCode === 429 || error.details?.retryable === true
+  const autoRefresh = error.statusCode !== 429 && error.details?.retryable === true;
+  const title = error.statusCode === 429
+    ? "This site is busy right now"
+    : autoRefresh
+      ? error.code === "COMPUTE_STARTING_PENDING"
+        ? "Starting up, back in a moment"
+        : "Back in a moment"
+      : "This site isn't available right now";
+  const advice = error.statusCode === 429
     ? "Please try again in a moment."
-    : "Please try again later.";
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${title}</title><style>:root{color-scheme:light dark;--bg:#f4f6f9;--surface:#ffffff;--inset:#eef1f6;--border:#dce1ea;--ink:#0b0e14;--muted:#525d70;--shadow:0 1px 2px rgba(11,14,20,.05),0 8px 24px rgba(11,14,20,.06)}@media (prefers-color-scheme:dark){:root{--bg:#0f1117;--surface:#161a24;--inset:#1e2330;--border:#272e3f;--ink:#f4f6fb;--muted:#a2adc2;--shadow:0 1px 2px rgba(0,0,0,.35),0 12px 32px rgba(0,0,0,.35)}}*{box-sizing:border-box}html{min-height:100%;background:var(--bg)}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:1.5rem;background:var(--bg);color:var(--ink);font:15px/1.6 Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}main{width:min(100%,28rem);padding:2rem;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:var(--shadow)}h1{margin:0 0 .5rem;font-size:1.375rem;font-weight:650;line-height:1.25;letter-spacing:-.025em}p{margin:0 0 1.25rem;color:var(--muted)}p.code{margin:0;padding:.625rem .75rem;border:1px solid var(--border);border-radius:8px;background:var(--inset);color:var(--muted);font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;line-height:1.45;overflow-wrap:anywhere}@media (max-width:480px){body{padding:1rem}main{padding:1.375rem}}</style></head><body><main><h1>${title}</h1><p>${advice}</p><p class="code">${escapeRefusalHtml(error.code)} · ${escapeRefusalHtml(requestId)}</p></main></body></html>`;
+    : autoRefresh
+      ? "Please try again in a moment. This page will refresh automatically."
+      : "Please try again later.";
+  const refreshTag = autoRefresh ? '<meta http-equiv="refresh" content="3">' : "";
+  const spinnerHtml = autoRefresh ? '<div class="spinner" aria-hidden="true"></div>' : "";
+  const spinnerCss = autoRefresh
+    ? ".spinner{width:24px;height:24px;margin:0 0 1rem;border:2.5px solid var(--border);border-top-color:var(--ink);border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media (prefers-reduced-motion:reduce){.spinner{animation:none;opacity:.6}}"
+    : "";
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">${refreshTag}<title>${title}</title><style>:root{color-scheme:light dark;--bg:#f4f6f9;--surface:#ffffff;--inset:#eef1f6;--border:#dce1ea;--ink:#0b0e14;--muted:#525d70;--shadow:0 1px 2px rgba(11,14,20,.05),0 8px 24px rgba(11,14,20,.06)}@media (prefers-color-scheme:dark){:root{--bg:#0f1117;--surface:#161a24;--inset:#1e2330;--border:#272e3f;--ink:#f4f6fb;--muted:#a2adc2;--shadow:0 1px 2px rgba(0,0,0,.35),0 12px 32px rgba(0,0,0,.35)}}*{box-sizing:border-box}html{min-height:100%;background:var(--bg)}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:1.5rem;background:var(--bg);color:var(--ink);font:15px/1.6 Inter,ui-sans-serif,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}main{width:min(100%,28rem);padding:2rem;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:var(--shadow)}${spinnerCss}h1{margin:0 0 .5rem;font-size:1.375rem;font-weight:650;line-height:1.25;letter-spacing:-.025em}p{margin:0 0 1.25rem;color:var(--muted)}p.code{margin:0;padding:.625rem .75rem;border:1px solid var(--border);border-radius:8px;background:var(--inset);color:var(--muted);font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;line-height:1.45;overflow-wrap:anywhere}@media (max-width:480px){body{padding:1rem}main{padding:1.375rem}}</style></head><body><main>${spinnerHtml}<h1>${title}</h1><p>${advice}</p><p class="code">${escapeRefusalHtml(error.code)} · ${escapeRefusalHtml(requestId)}</p></main></body></html>`;
 }
 export function isExpectedComputeError(code: string): boolean {
   const parsed = computeErrorCodeSchema.safeParse(code);
@@ -793,7 +818,6 @@ export const computeWorkloadStateSchema = z.enum(["idle", "queued", "starting", 
 export const computeDecimalSchema = z.string().max(39).regex(/^(0|[1-9][0-9]{0,25})(\.[0-9]{1,12})?$/, "Expected a nonnegative decimal with at most 26 integer and 12 fractional digits");
 export const computeRateSchema = z.string().max(31).regex(/^(0|[1-9][0-9]{0,17})(\.[0-9]{1,12})?$/, "Expected a rate with at most 18 integer and 12 fractional digits");
 export const computeCurrencySchema = z.string().regex(/^[a-z]{3}$/);
-export const computeResourceUnitSchema = z.enum(["vcpu_second", "gib_memory_second", "gib_scratch_second"]);
 export const computeQuantitiesSchema = z.object({
   vcpuSeconds: computeIntegerSchema,
   memoryGiBSeconds: computeIntegerSchema,
@@ -1046,10 +1070,24 @@ export const containerRecordMetricRequestSchema = z.object({
   }).strict()).min(1).max(20),
 }).strict();
 export const containerRecordMetricResponseSchema = z.object({ accepted: z.number().int().min(0).max(20) }).strict();
+export const containerPublishRealtimeRequestSchema = z.object({
+  topic: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/),
+  event: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,79}$/),
+  payload: z.json().optional(),
+  ephemeral: z.boolean().optional(),
+}).strict().superRefine((value, context) => {
+  if (value.payload === undefined) return;
+  const encoded = new TextEncoder().encode(JSON.stringify(value.payload)).byteLength;
+  if (encoded > 49_152) {
+    context.addIssue({ code: "custom", path: ["payload"], message: "Realtime payload must be 48 KiB or smaller" });
+  }
+});
+export const containerPublishRealtimeResponseSchema = z.object({ accepted: z.literal(true) }).strict();
 /** These capability-scoped HTTPS methods grant no Data, Files or billing access. */
 export const containerCapabilityOperations = {
   invokeFunction: { path: "/_opencloud/containers/invoke-function", input: containerInvokeFunctionRequestSchema, output: containerInvokeFunctionResponseSchema },
   recordMetric: { path: "/_opencloud/containers/record-metric", input: containerRecordMetricRequestSchema, output: containerRecordMetricResponseSchema },
+  publishRealtime: { path: "/_opencloud/containers/publish-realtime", input: containerPublishRealtimeRequestSchema, output: containerPublishRealtimeResponseSchema },
 } as const;
 
 export const containerRegistryHostSchema = z.string().min(1).max(253).regex(/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$/).refine(value => {
@@ -1072,7 +1110,6 @@ export const computePriceVersionSchema = computePriceDefinitionSchema.extend({
   id: computeIdSchema, version: z.number().int().positive(),
   state: z.enum(["published", "retired"]), publishedAt: computeTimestampSchema,
 });
-export const computePriceDraftSchema = computePriceDefinitionSchema.extend({ revision: computeIntegerSchema, updatedAt: computeTimestampSchema });
 export const computeCommercialModeSchema = z.enum(["operator", "workspace_plan", "organisation_stripe", "personal_managed"]);
 export const computePayerSettingsSchema = z.object({
   payerId: computeIdSchema, enabled: z.boolean(), mode: computeCommercialModeSchema,
