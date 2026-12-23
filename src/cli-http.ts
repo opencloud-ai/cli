@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import {
+  isDeploymentSubmissionRequest,
+  resolveSandboxOriginHeaders,
+  SANDBOX_CHAT_ORIGIN_HEADERS,
+} from "./sandbox-origin.js";
 
 /**
  * Names the CLI on every request to the OpenCloud API and gives each request
@@ -149,8 +154,20 @@ export function withCliHeaders(
     );
     if (!headers.has("user-agent")) headers.set("user-agent", cliUserAgent());
     if (!headers.has("x-request-id")) headers.set("x-request-id", newRequestId());
+    const url = requestUrl(input);
+    const method = init.method ?? (input instanceof Request ? input.method : "GET");
+    if (
+      apiUrl &&
+      isDeploymentSubmissionRequest(apiUrl, url, method) &&
+      !Object.values(SANDBOX_CHAT_ORIGIN_HEADERS).some((name) => headers.has(name))
+    ) {
+      const sandboxHeaders = await resolveSandboxOriginHeaders();
+      for (const [name, value] of Object.entries(sandboxHeaders)) {
+        if (!headers.has(name)) headers.set(name, value);
+      }
+    }
     const requestId = headers.get("x-request-id") ?? "";
-    if (apiUrl) noteApiRequest(apiUrl, requestUrl(input), headers.get("authorization"));
+    if (apiUrl) noteApiRequest(apiUrl, url, headers.get("authorization"));
     let response: Response;
     try {
       response = await (base ?? globalThis.fetch)(input, { ...init, headers });

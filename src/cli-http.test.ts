@@ -14,6 +14,7 @@ import {
   withCliHeaders,
 } from "./cli-http.js";
 import { doctorDiagnostics } from "./doctor.js";
+import { SANDBOX_CHAT_ORIGIN_HEADERS } from "./sandbox-origin.js";
 
 const REQUEST_ID = /^cli-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -165,5 +166,205 @@ describe("CLI request headers", () => {
       { headers: { authorization: "Bearer foreign-token" } },
     );
     expect(usedApiCredential("https://api.example.test")).toBe("used-token");
+  });
+
+  it("forwards sandbox chat origin headers only on API deployment submissions and re-reads atomic session file updates", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "cli-http-sandbox-"));
+    const appId = "11111111-1111-4111-8111-111111111111";
+    const draftId = "22222222-2222-4222-8222-222222222222";
+    const sessionId = "33333333-3333-4333-8333-333333333333";
+    const workspaceId = "44444444-4444-4444-8444-444444444444";
+    const ctxFile = path.join(root, `${sessionId}.json`);
+    const prevEnv = {
+      file: process.env.OPENCLOUD_SANDBOX_SESSION_FILE,
+      engine: process.env.OPENCLOUD_SANDBOX_ENGINE,
+      sessionId: process.env.OPENCLOUD_SANDBOX_SESSION_ID,
+      appId: process.env.OPENCLOUD_APP_ID,
+      workspace: process.env.OPENCLOUD_WORKSPACE,
+    };
+    try {
+      await writeFile(
+        ctxFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          engine: "claude",
+          daemonSessionId: sessionId,
+          sessionId: null,
+          appId,
+          workspaceId,
+          rootWorkspace: true,
+        }),
+      );
+      process.env.OPENCLOUD_SANDBOX_SESSION_FILE = ctxFile;
+      process.env.OPENCLOUD_SANDBOX_ENGINE = "claude";
+      delete process.env.OPENCLOUD_SANDBOX_SESSION_ID;
+      delete process.env.OPENCLOUD_APP_ID;
+      delete process.env.OPENCLOUD_WORKSPACE;
+
+      const { calls, fetcher } = recordingFetch();
+      const client = new OpenCloudClient({
+        apiUrl: "https://api.example.test",
+        token: "sandbox-token",
+        fetch: fetcher,
+      });
+
+      // Before native sessionId is written, no sandbox headers are sent.
+      await client.post(`/v1/apps/${appId}/drafts/${draftId}/deploy`, undefined, "idem-1");
+      expect(calls[0]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.engine)).toBeNull();
+      expect(calls[0]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.sessionId)).toBeNull();
+
+      // Daemon updates the context file once the native session ID is known.
+      await writeFile(
+        ctxFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          engine: "claude",
+          daemonSessionId: sessionId,
+          sessionId: "claude-native-99",
+          appId,
+          workspaceId,
+          rootWorkspace: true,
+        }),
+      );
+
+      // Non-deploy requests never carry sandbox chat headers.
+      await client.get(`/v1/apps/${appId}/deployments`);
+      await client.post(`/v1/apps/${appId}/restart`, { reason: "test" });
+      expect(calls[1]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.engine)).toBeNull();
+      expect(calls[2]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.engine)).toBeNull();
+
+      // All three deployment submission endpoints carry the fresh headers.
+      await client.post(`/v1/apps/${appId}/drafts/${draftId}/deploy`, undefined, "idem-2");
+      await client.post(`/v1/apps/${appId}/dev-sessions/${sessionId}/promote`, undefined, "idem-3");
+      await client.post(`/v1/apps/${appId}/deployments`, { ok: true }, "idem-4");
+      for (const idx of [3, 4, 5]) {
+        expect(calls[idx]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.engine)).toBe("claude");
+        expect(calls[idx]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.sessionId)).toBe("claude-native-99");
+        expect(calls[idx]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.chatAppId)).toBe(appId);
+        expect(calls[idx]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.workspaceId)).toBe(workspaceId);
+        expect(calls[idx]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.rootWorkspace)).toBe("1");
+      }
+
+      // Cross-origin POSTs never receive sandbox headers.
+      await withCliHeaders(fetcher, { apiUrl: "https://api.example.test" })(
+        `https://other.example.test/v1/apps/${appId}/drafts/${draftId}/deploy`,
+        { method: "POST" },
+      );
+      expect(calls[6]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.engine)).toBeNull();
+
+      // Explicit caller-set sandbox headers (required or optional) are never mixed with environment context.
+      await withCliHeaders(fetcher, { apiUrl: "https://api.example.test" })(
+        `https://api.example.test/v1/apps/${appId}/drafts/${draftId}/deploy`,
+        {
+          method: "POST",
+          headers: { [SANDBOX_CHAT_ORIGIN_HEADERS.engine]: "codex" },
+        },
+      );
+      expect(calls[7]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.engine)).toBe("codex");
+      expect(calls[7]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.sessionId)).toBeNull();
+
+      await withCliHeaders(fetcher, { apiUrl: "https://api.example.test" })(
+        `https://api.example.test/v1/apps/${appId}/drafts/${draftId}/deploy`,
+        {
+          method: "POST",
+          headers: { [SANDBOX_CHAT_ORIGIN_HEADERS.chatAppId]: appId },
+        },
+      );
+      expect(calls[8]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.chatAppId)).toBe(appId);
+      expect(calls[8]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.engine)).toBeNull();
+      expect(calls[8]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.sessionId)).toBeNull();
+      expect(calls[8]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.workspaceId)).toBeNull();
+      expect(calls[8]!.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.rootWorkspace)).toBeNull();
+
+      // Typed OpenCloudClient.call("deployDraft") with query string and call("promoteDevRevision") forward headers.
+      const now = "2026-12-23T00:00:00.000Z";
+      const sha = "a".repeat(64);
+      const deployResponse = {
+        draft: {
+          id: draftId,
+          appId,
+          name: "Test draft",
+          revision: 1,
+          status: "deployed",
+          artifactSha256: sha,
+          sdkVersion: "2.10.0",
+          manifest: { schemaVersion: 3 },
+          validation: null,
+          baseDeploymentId: null,
+          createdAt: now,
+          updatedAt: now,
+          deployedAt: now,
+        },
+        deployment: {
+          id: "55555555-5555-4555-8555-555555555555",
+          appId,
+          version: "20261223-1",
+          artifactSha256: sha,
+          sdkVersion: "2.10.0",
+          manifest: { schemaVersion: 3 },
+          state: "queued",
+          rollbackOfDeploymentId: null,
+          error: null,
+          createdAt: now,
+          activatedAt: null,
+        },
+        operation: {
+          id: "66666666-6666-4666-8666-666666666666",
+          appId,
+          deploymentId: "55555555-5555-4555-8555-555555555555",
+          type: "deploy",
+          state: "queued",
+          actorType: "agent",
+          actorId: "agent-1",
+          idempotencyKey: "typed-deploy-1",
+          attemptCount: 0,
+          result: null,
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+          finishedAt: null,
+        },
+      };
+      const typedRec = recordingFetch(() => Response.json(deployResponse, { status: 202 }));
+      const typedClient = new OpenCloudClient({
+        apiUrl: "https://api.example.test",
+        token: "sandbox-token",
+        fetch: typedRec.fetcher,
+      });
+      await typedClient.call(
+        "deployDraft",
+        {
+          appId,
+          draftId,
+          query: { expectedActiveDeploymentId: "77777777-7777-4777-8777-777777777777" },
+        },
+        { idempotencyKey: "typed-deploy-1" },
+      );
+      await typedClient.call(
+        "promoteDevRevision",
+        { appId, sessionId },
+        { idempotencyKey: "typed-promote-1" },
+      );
+      expect(typedRec.calls).toHaveLength(2);
+      for (const call of typedRec.calls) {
+        expect(call.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.engine)).toBe("claude");
+        expect(call.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.sessionId)).toBe("claude-native-99");
+        expect(call.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.chatAppId)).toBe(appId);
+        expect(call.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.workspaceId)).toBe(workspaceId);
+        expect(call.headers.get(SANDBOX_CHAT_ORIGIN_HEADERS.rootWorkspace)).toBe("1");
+      }
+    } finally {
+      if (prevEnv.file === undefined) delete process.env.OPENCLOUD_SANDBOX_SESSION_FILE;
+      else process.env.OPENCLOUD_SANDBOX_SESSION_FILE = prevEnv.file;
+      if (prevEnv.engine === undefined) delete process.env.OPENCLOUD_SANDBOX_ENGINE;
+      else process.env.OPENCLOUD_SANDBOX_ENGINE = prevEnv.engine;
+      if (prevEnv.sessionId === undefined) delete process.env.OPENCLOUD_SANDBOX_SESSION_ID;
+      else process.env.OPENCLOUD_SANDBOX_SESSION_ID = prevEnv.sessionId;
+      if (prevEnv.appId === undefined) delete process.env.OPENCLOUD_APP_ID;
+      else process.env.OPENCLOUD_APP_ID = prevEnv.appId;
+      if (prevEnv.workspace === undefined) delete process.env.OPENCLOUD_WORKSPACE;
+      else process.env.OPENCLOUD_WORKSPACE = prevEnv.workspace;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
