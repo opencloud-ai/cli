@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.33.0
+
+- Personal Agent Sandbox release origin forwarding:
+  - Reads optional sandbox chat session context from
+    `OPENCLOUD_SANDBOX_SESSION_FILE` (preferred, re-read on each deployment
+    submission so daemon-updated native session IDs are captured) or
+    `OPENCLOUD_SANDBOX_ENGINE` / `OPENCLOUD_SANDBOX_SESSION_ID` environment
+    fallbacks, and forwards display-only `x-opencloud-sandbox-*` headers on
+    same-origin deployment and dev-promotion `POST` requests
+    (`/v1/apps/:appId/deployments`, `/v1/apps/:appId/drafts/:draftId/deploy`,
+    and `/v1/apps/:appId/dev-sessions/:sessionId/promote`).
+  - Rejects symlinks, relative paths, oversized or malformed session context
+    files, and terminal PTYs without failing deployments, and never falls back
+    to `OPENCLOUD_SANDBOX_DAEMON_SESSION_ID`.
+
 ## 3.32.0
 
 - SDK `2.10.0` default and Realtime / persistent WebSocket manifest support:
