@@ -11,6 +11,7 @@ import path from "node:path";
 import { z } from "zod";
 import {
   organisationDirectoryViewSchema,
+  organisationSchema,
   type OrganisationDirectoryView,
 } from "@opencloud/contracts";
 import { normalizeApiUrl } from "./account-auth.js";
@@ -39,13 +40,18 @@ export interface WorkspacePreferences {
   defaults: Record<string, string>;
 }
 
+export type CliWorkspacePlan =
+  | OrganisationDirectoryView["organisation"]["plan"]
+  | "core"
+  | "scale";
+
 export interface CliWorkspaceSummary {
   id: string;
   workspaceId: string;
   organisationId: string;
   name: string;
   status: OrganisationDirectoryView["organisation"]["status"];
-  plan: OrganisationDirectoryView["organisation"]["plan"];
+  plan: CliWorkspacePlan;
   role: OrganisationDirectoryView["membership"]["role"];
   pinned: boolean;
   capabilities: OrganisationDirectoryView["capabilities"];
@@ -214,7 +220,20 @@ export function resolvePinnedWorkspace(input: {
   return null;
 }
 
-const workspaceListSchema = z.array(organisationDirectoryViewSchema);
+/**
+ * OpenCloud 3.0 uses free/pro/enterprise; retain legacy core/scale values in
+ * the CLI reader so older 2.x installations keep working during rollout.
+ */
+const cliWorkspacePlanSchema = z.enum(["free", "pro", "core", "scale", "enterprise"]);
+const cliOrganisationDirectoryViewSchema = organisationDirectoryViewSchema.extend({
+  organisation: organisationSchema.extend({
+    plan: cliWorkspacePlanSchema.default("free"),
+  }),
+});
+export type CliOrganisationDirectoryView = z.infer<
+  typeof cliOrganisationDirectoryViewSchema
+>;
+const workspaceListSchema = z.array(cliOrganisationDirectoryViewSchema);
 
 /**
  * Lists the active workspaces the authenticated account belongs to.
@@ -223,7 +242,7 @@ const workspaceListSchema = z.array(organisationDirectoryViewSchema);
  */
 export async function fetchAccessibleWorkspaces(
   control: Pick<OpenCloudClient, "get">,
-): Promise<OrganisationDirectoryView[]> {
+): Promise<CliOrganisationDirectoryView[]> {
   let raw: unknown;
   try {
     raw = await control.get("/v1/workspaces");
@@ -242,7 +261,7 @@ export async function fetchAccessibleWorkspaces(
 }
 
 export function summarizeWorkspaces(
-  views: readonly OrganisationDirectoryView[],
+  views: readonly CliOrganisationDirectoryView[],
   pinnedWorkspaceId: string | null,
 ): CliWorkspaceSummary[] {
   const normalizedPin = pinnedWorkspaceId?.toLowerCase() ?? null;

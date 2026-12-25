@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
   "package": "@opencloud/cli",
-  "version": "3.26.0",
+  "version": "3.33.1",
   "sourceRepository": "https://github.com/opencloud-ai/cli",
   "provenance": {
-    "source": "recursive --help output from the release-candidate package build",
+    "source": "recursive --help output generated from cli/opencloud workspace build",
     "entrypoint": "node_modules/@opencloud/cli/dist/index.cjs",
     "rootUsage": "opencloud [options] [command]",
-    "entrypointSha256": "a18f946204f2f063abcef1376ce0a81fe379e153a92a526b1fd59f15aa571c1c",
-    "groupCount": 36,
-    "leafCount": 193
+    "groupCount": 37,
+    "leafCount": 197
   },
   "groups": [
     "opencloud auth|opencloud auth [options] [command]",
     "opencloud workspace|opencloud workspace [options] [command]",
     "opencloud telemetry|opencloud telemetry [options] [command]",
+    "opencloud issue|opencloud issue [options] [command]",
     "opencloud app|opencloud app [options] [command]",
     "opencloud app export|opencloud app export [options] [command]",
     "opencloud app import|opencloud app import [options] [command]",
@@ -65,6 +65,10 @@
     "opencloud telemetry status|opencloud telemetry status [options]",
     "opencloud telemetry enable|opencloud telemetry enable [options]",
     "opencloud telemetry disable|opencloud telemetry disable [options]",
+    "opencloud issue submit|opencloud issue submit [options]",
+    "opencloud issue list|opencloud issue list [options]",
+    "opencloud issue get|opencloud issue get [options] <issue-number>",
+    "opencloud issue ack|opencloud issue ack [options] [issue-numbers...]",
     "opencloud app export create|opencloud app export create [options] <app-id>",
     "opencloud app export get|opencloud app export get [options] <app-id> <export-id>",
     "opencloud app export download|opencloud app export download [options] <app-id> <export-id>",

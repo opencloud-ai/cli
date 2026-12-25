@@ -21,7 +21,20 @@ import {
   createAppRequestSchema,
   createCredentialRequestSchema,
   createPendingAppRequestSchema,
+  DEPLOYMENT_DESCRIPTION_MAX_LENGTH,
+  DEPLOYMENT_MCP_CLIENT_NAME_MAX_LENGTH,
+  DEPLOYMENT_SANDBOX_SESSION_ID_PATTERN,
+  deploymentDescriptionSchema,
+  deploymentMcpClientNameSchema,
+  deploymentReleaseBodySchema,
+  deploymentReleasedFromSchema,
+  deploymentSandboxEngineSchema,
+  deploymentSandboxSessionIdSchema,
   deploymentStateSchema,
+  normalizeDeploymentDescription,
+  normalizeDeploymentMcpClientName,
+  type DeploymentReleasedFrom,
+  type DeploymentSandboxEngine,
   operationStateSchema,
   operatorCreateAppRequestSchema,
   requestAppAccessTokenApprovalSchema,
@@ -57,7 +70,20 @@ export {
   createAppRequestSchema,
   createCredentialRequestSchema,
   createPendingAppRequestSchema,
+  DEPLOYMENT_DESCRIPTION_MAX_LENGTH,
+  DEPLOYMENT_MCP_CLIENT_NAME_MAX_LENGTH,
+  DEPLOYMENT_SANDBOX_SESSION_ID_PATTERN,
+  deploymentDescriptionSchema,
+  deploymentMcpClientNameSchema,
+  deploymentReleaseBodySchema,
+  deploymentReleasedFromSchema,
+  deploymentSandboxEngineSchema,
+  deploymentSandboxSessionIdSchema,
   deploymentStateSchema,
+  normalizeDeploymentDescription,
+  normalizeDeploymentMcpClientName,
+  type DeploymentReleasedFrom,
+  type DeploymentSandboxEngine,
   operationStateSchema,
   operatorCreateAppRequestSchema,
   requestAppAccessTokenApprovalSchema,
@@ -74,11 +100,6 @@ export const alertStateSchema = z.enum([
   "unknown",
   "invalid",
 ]);
-
-export const deploymentSubmissionSchema = z.object({
-  manifest: openCloudManifestSchema,
-  artifactSha256: z.string().regex(/^[a-f0-9]{64}$/),
-});
 
 export type AppVisibility = z.infer<typeof appVisibilitySchema>;
 export type AppAiCredentialSource = z.infer<typeof appAiCredentialSourceSchema>;
@@ -198,6 +219,8 @@ export interface AppDeploymentTruth {
   activeDeployment: {
     id: string;
     version: string;
+    description?: string | null;
+    releasedFrom?: DeploymentReleasedFrom | null;
     artifactSha256: string;
     state: DeploymentState;
     activatedAt: string | null;
@@ -323,6 +346,10 @@ export interface DeploymentRecord {
   id: string;
   appId: string;
   version: string;
+  /** Optional short plain-text summary of what this release changes; absent on older installations. */
+  description?: string | null;
+  /** Optional display-only origin describing the chat or channel that created this release; absent on older installations. */
+  releasedFrom?: DeploymentReleasedFrom | null;
   artifactSha256: string;
   sdkVersion: string;
   manifest: unknown;
@@ -470,6 +497,13 @@ export interface AgentFeedSignal {
   lastSampleAt?: string | null;
 }
 
+export interface AgentFeedAlertTarget {
+  kind: "cron" | "operation" | "job_queue";
+  name: string;
+  id?: string | null;
+  count?: number;
+}
+
 export interface AgentFeedAlert {
   id: string;
   kind: "builtin" | "custom_metric";
@@ -478,6 +512,7 @@ export interface AgentFeedAlert {
   title: string;
   observedAt: string;
   lastTransitionAt: string | null;
+  target?: AgentFeedAlertTarget;
   metric?: {
     name: string;
     type: "counter" | "gauge";

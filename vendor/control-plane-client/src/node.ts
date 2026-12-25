@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { ControlPlaneTransport, type TransportOptions } from "./transport.js";
 export { waitForDraftValidation, draftValidationWaitTimeoutMs, DraftValidationWaitTimeoutError } from "./draft-validation.js";
 
-export { ApiError, isApiError } from "./errors.js";
+export { ApiError, apiErrorFromResponse, isApiError } from "./errors.js";
 export type { ApiErrorOptions } from "./errors.js";
 export type {
   AbortableRequestOptions,
@@ -36,9 +36,13 @@ export class OpenCloudClient extends ControlPlaneTransport {
     manifest: unknown,
     archive: Buffer,
     idempotencyKey = randomUUID(),
+    options?: { readonly description?: string | undefined },
   ): Promise<unknown> {
     const form = new FormData();
     form.append("manifest", JSON.stringify(manifest));
+    if (options?.description !== undefined) {
+      form.append("description", options.description);
+    }
     const bytes = new Uint8Array(archive.byteLength);
     bytes.set(archive);
     form.append(

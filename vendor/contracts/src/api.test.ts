@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  appSlugSchema,
   assignAppIdentityActivationRequestSchema,
   assignAppIdentityLegacyRequestSchema,
   assignAppIdentityRequestSchema,
@@ -62,6 +63,15 @@ describe("agent app identity contract", () => {
         activationId: "not-an-opaque-uuid",
       }),
     ).toThrow();
+  });
+});
+
+describe("app slug reservation contract", () => {
+  it("reserves app alongside other platform subdomains", () => {
+    expect(appSlugSchema.safeParse("app").success).toBe(false);
+    expect(appSlugSchema.safeParse("api").success).toBe(false);
+    expect(appSlugSchema.safeParse("auth").success).toBe(false);
+    expect(appSlugSchema.safeParse("notes").success).toBe(true);
   });
 });
 

@@ -4,12 +4,13 @@ import { OPENCLOUD_CLI_EXECUTABLE } from "./brand-text.js";
  * Renders the public CLI installer (`docs/site/public/install.sh`) for an
  * installation. The canonical script installs the pinned CLI release, checks
  * its published checksum and links the `opencloud` executable; for the CLI's
- * own command and product name it is returned unchanged. A brand command
- * additionally gets a small `<command>` wrapper that defaults
+ * own command and product name it is returned unchanged. A brand command gets
+ * a small `<command>` wrapper instead of the `opencloud` link: it defaults
  * `OPENCLOUD_API_URL` to this installation's API (an explicit value still
  * wins) and runs the installed executable, and the messages name the brand.
- * Stored logins stay separate per installation because the CLI keys them by
- * API URL.
+ * The brand installer never creates or checks an `opencloud` command, which
+ * would otherwise default to OpenCloud's API. Stored logins stay separate per
+ * installation because the CLI keys them by API URL.
  */
 export interface CliInstallerValues {
   readonly productName: string;
@@ -21,6 +22,16 @@ export interface CliInstallerValues {
 const CANONICAL_PRODUCT = "OpenCloud CLI";
 const DOWNLOAD_ANCHOR = 'download_directory="$(mktemp -d';
 const LINK_ANCHOR = 'ln -sfn "$opencloud_executable" "$opencloud_link"\n';
+const LINK_CHECK = `if [[ -e "$opencloud_link" && ! -L "$opencloud_link" ]]; then
+  fail "$opencloud_link already exists and is not a symbolic link"
+fi
+if [[ -L "$opencloud_link" ]]; then
+  existing_target="$(readlink "$opencloud_link")"
+  if [[ "$existing_target" != "$install_root/"*"/node_modules/.bin/opencloud" ]]; then
+    fail "$opencloud_link is not managed by this installer"
+  fi
+fi
+`;
 const SUCCESS_ANCHOR =
   "printf 'OpenCloud CLI %s installed at %s\\n' \"$CLI_VERSION\" \"$opencloud_link\"\n";
 const RUN_HINT = "printf 'Run: opencloud doctor\\n'\n";
@@ -50,6 +61,7 @@ export function renderCliInstaller(
   for (const anchor of [
     DOWNLOAD_ANCHOR,
     LINK_ANCHOR,
+    LINK_CHECK,
     SUCCESS_ANCHOR,
     RUN_HINT,
     PATH_HINT,
@@ -72,10 +84,12 @@ export function renderCliInstaller(
 
   const command = values.cliCommand;
   script = script
+    .replace(LINK_CHECK, "")
     .replace(
       DOWNLOAD_ANCHOR,
       `brand_command='${command}'
 brand_api_url='${values.apiUrl}'
+brand_product='${values.productName}'
 brand_marker='# Managed by the ${product} installer.'
 brand_link="$bin_directory/$brand_command"
 
@@ -96,12 +110,15 @@ ${DOWNLOAD_ANCHOR}`,
     )
     .replace(
       LINK_ANCHOR,
-      `${LINK_ANCHOR}
-brand_wrapper="$(mktemp "$bin_directory/.$brand_command.XXXXXX")"
+      `brand_wrapper="$(mktemp "$bin_directory/.$brand_command.XXXXXX")"
 {
   printf '#!/usr/bin/env bash\\n'
   printf '%s\\n' "$brand_marker"
   printf 'export OPENCLOUD_API_URL="\${OPENCLOUD_API_URL:-%s}"\\n' "$brand_api_url"
+  # CLI releases that know them name the product and this command in their
+  # messages; earlier ones ignore them.
+  printf 'export OPENCLOUD_CLI_PRODUCT_NAME=%q\\n' "$brand_product"
+  printf 'export OPENCLOUD_CLI_COMMAND=%q\\n' "$brand_command"
   printf 'exec %q "$@"\\n' "$opencloud_executable"
 } > "$brand_wrapper"
 chmod 0755 "$brand_wrapper"

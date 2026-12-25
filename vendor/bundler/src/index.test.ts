@@ -806,6 +806,64 @@ containers:
       }),
     ]);
   });
+
+  it("warns when a sending-only email alias has no default replyTo, and stays quiet when replyTo or function is set", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "opencloud-bundler-email-"));
+    temporaryDirectories.push(dir);
+    await Promise.all([
+      mkdir(path.join(dir, "frontend"), { recursive: true }),
+      mkdir(path.join(dir, "functions/receive-support"), { recursive: true }),
+    ]);
+    await Promise.all([
+      writeFile(
+        path.join(dir, "frontend/index.html"),
+        '<!doctype html><script type="module">import { opencloud } from "/_opencloud/sdk.js"; console.log(opencloud);</script>',
+      ),
+      writeFile(
+        path.join(dir, "functions/receive-support/index.ts"),
+        'import { defineFunction, schema } from "@opencloud/server"; export default defineFunction({ input: schema.record(), handler: () => ({ ok: true }) });',
+      ),
+      writeFile(
+        path.join(dir, "opencloud.yaml"),
+        `schemaVersion: 3
+appId: 11111111-1111-4111-8111-111111111111
+frontend:
+  directory: frontend
+  spa: true
+runtime:
+  sdk:
+    version: 2.9.0
+functions:
+  - name: receive-support
+    entrypoint: functions/receive-support/index.ts
+    access: system
+email:
+  addresses:
+    - name: support
+      function: receive-support
+    - name: hello
+      displayName: Qtinerary
+      replyTo: hello@qtinerary.com
+    - name: noreply
+      displayName: No Reply
+`,
+      ),
+    ]);
+
+    const built = await buildBundle(dir);
+    expect(built.manifest.email?.addresses).toEqual([
+      { name: "support", function: "receive-support" },
+      { name: "hello", displayName: "Qtinerary", replyTo: "hello@qtinerary.com" },
+      { name: "noreply", displayName: "No Reply" },
+    ]);
+    expect(built.warnings).toEqual([
+      expect.objectContaining({
+        code: "EMAIL_SENDING_ONLY_NO_REPLY_TO",
+        path: "opencloud.yaml",
+      }),
+    ]);
+    expect(built.warnings[0]?.message).toContain('"noreply"');
+  });
 });
 
 async function functionFixture(

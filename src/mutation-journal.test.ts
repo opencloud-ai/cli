@@ -1,6 +1,12 @@
-import { closeSync, constants as fsConstants, openSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  openSync,
+  promises as fsPromises,
+} from "node:fs";
 import {
   chmod,
+  link,
   mkdtemp,
   mkdir,
   readFile,
@@ -1707,4 +1713,311 @@ describe("mutation journal", () => {
       error.pending?.baseDeploymentChanged !== true,
     );
   });
+
+  it("re-anchors a uniform st_dev-only witness mismatch when binding.json matches on non-mountpoint hosts", async () => {
+    for (const legacySchema2 of [false, true]) {
+      const root = await temporaryDirectory();
+      const directory = path.join(root, "journal");
+      const witnessFile = path.join(
+        root,
+        ".journal.mutation-journal-identity.json",
+      );
+      await MutationJournal.open({ directory, apiUrl: API_URL, appId: APP_ID });
+      const original = JSON.parse(await readFile(witnessFile, "utf8"));
+      const currentDev = String(original.rootDev);
+      const shiftedDev = String(Number(currentDev) + 777);
+      const remountedWitness: Record<string, unknown> = {
+        ...original,
+        rootDev: shiftedDev,
+        entriesDev: shiftedDev,
+        locksDev: shiftedDev,
+      };
+      if (legacySchema2) {
+        remountedWitness.schemaVersion = 2;
+        delete remountedWitness.state;
+      }
+      await writeFile(witnessFile, `${JSON.stringify(remountedWitness)}\n`, {
+        mode: 0o600,
+      });
+
+      const reopened = await MutationJournal.open({
+        directory,
+        apiUrl: API_URL,
+        appId: APP_ID,
+      });
+      const updated = JSON.parse(await readFile(witnessFile, "utf8"));
+      expect(updated).toMatchObject({
+        schemaVersion: legacySchema2 ? 2 : 3,
+        journalId: original.journalId,
+        rootDev: currentDev,
+        entriesDev: currentDev,
+        locksDev: currentDev,
+        rootIno: original.rootIno,
+        entriesIno: original.entriesIno,
+        locksIno: original.locksIno,
+        rootUid: original.rootUid,
+        entriesUid: original.entriesUid,
+        locksUid: original.locksUid,
+      });
+      if (legacySchema2) {
+        expect("state" in updated).toBe(false);
+      } else {
+        expect(updated.state).toBe("ready");
+      }
+
+      await reopened.run(
+        {
+          commandId: "opencloud app restart",
+          safeScope: { appId: APP_ID },
+          safeRequest: { action: "restart" },
+        },
+        async (run) => {
+          await run.markAttempted();
+          await run.complete();
+        },
+      );
+    }
+  });
+
+  it("still rejects non-uniform dev, inode, uid, or binding mismatches during remount", async () => {
+    const setupShifted = async () => {
+      const root = await temporaryDirectory();
+      const directory = path.join(root, "journal");
+      const witnessFile = path.join(
+        root,
+        ".journal.mutation-journal-identity.json",
+      );
+      await MutationJournal.open({ directory, apiUrl: API_URL, appId: APP_ID });
+      const original = JSON.parse(await readFile(witnessFile, "utf8"));
+      const shiftedDev = String(Number(original.rootDev) + 777);
+      return { root, directory, witnessFile, original, shiftedDev };
+    };
+
+    // 1. Non-uniform dev mismatches.
+    for (const mutate of [
+      (w: Record<string, unknown>, shiftedDev: string) => ({ ...w, rootDev: shiftedDev }),
+      (w: Record<string, unknown>, shiftedDev: string) => ({ ...w, entriesDev: shiftedDev }),
+      (w: Record<string, unknown>, shiftedDev: string) => ({ ...w, locksDev: shiftedDev }),
+      (w: Record<string, unknown>, shiftedDev: string) => ({
+        ...w,
+        rootDev: shiftedDev,
+        entriesDev: shiftedDev,
+        locksDev: String(Number(shiftedDev) + 1),
+      }),
+    ]) {
+      const { directory, witnessFile, original, shiftedDev } = await setupShifted();
+      const written = mutate(original, shiftedDev);
+      await writeFile(witnessFile, `${JSON.stringify(written)}\n`, { mode: 0o600 });
+      await expect(
+        MutationJournal.open({ directory, apiUrl: API_URL, appId: APP_ID }),
+      ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+      expect(JSON.parse(await readFile(witnessFile, "utf8"))).toEqual(written);
+    }
+
+    // 2. Any inode mismatch even when dev shifted uniformly.
+    for (const field of ["rootIno", "entriesIno", "locksIno"] as const) {
+      const { directory, witnessFile, original, shiftedDev } = await setupShifted();
+      const written = {
+        ...original,
+        rootDev: shiftedDev,
+        entriesDev: shiftedDev,
+        locksDev: shiftedDev,
+        [field]: String(Number(original[field]) + 1),
+      };
+      await writeFile(witnessFile, `${JSON.stringify(written)}\n`, { mode: 0o600 });
+      await expect(
+        MutationJournal.open({ directory, apiUrl: API_URL, appId: APP_ID }),
+      ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+      expect(JSON.parse(await readFile(witnessFile, "utf8"))).toEqual(written);
+    }
+
+    // 3. Any uid mismatch even when dev shifted uniformly and inodes match.
+    for (const field of ["rootUid", "entriesUid", "locksUid"] as const) {
+      const { directory, witnessFile, original, shiftedDev } = await setupShifted();
+      if (original[field] === null) continue;
+      const written = {
+        ...original,
+        rootDev: shiftedDev,
+        entriesDev: shiftedDev,
+        locksDev: shiftedDev,
+        [field]: String(Number(original[field]) + 1),
+      };
+      await writeFile(witnessFile, `${JSON.stringify(written)}\n`, { mode: 0o600 });
+      await expect(
+        MutationJournal.open({ directory, apiUrl: API_URL, appId: APP_ID }),
+      ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+      expect(JSON.parse(await readFile(witnessFile, "utf8"))).toEqual(written);
+    }
+
+    // 4. Missing binding.json.
+    {
+      const { directory, witnessFile, original, shiftedDev } = await setupShifted();
+      const written = {
+        ...original,
+        rootDev: shiftedDev,
+        entriesDev: shiftedDev,
+        locksDev: shiftedDev,
+      };
+      await writeFile(witnessFile, `${JSON.stringify(written)}\n`, { mode: 0o600 });
+      await rm(path.join(directory, "binding.json"));
+      await expect(
+        MutationJournal.open({ directory, apiUrl: API_URL, appId: APP_ID }),
+      ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+      expect(JSON.parse(await readFile(witnessFile, "utf8"))).toEqual(written);
+    }
+
+    // 5. Mismatched binding.json (journalId, appId, apiBaseSha256).
+    for (const override of [
+      { journalId: "33333333-3333-4333-8333-333333333333" },
+      { appId: OTHER_APP_ID },
+      { apiBaseSha256: "b".repeat(64) },
+    ]) {
+      const { directory, witnessFile, original, shiftedDev } = await setupShifted();
+      const written = {
+        ...original,
+        rootDev: shiftedDev,
+        entriesDev: shiftedDev,
+        locksDev: shiftedDev,
+      };
+      await writeFile(witnessFile, `${JSON.stringify(written)}\n`, { mode: 0o600 });
+      const bindingFile = path.join(directory, "binding.json");
+      const binding = JSON.parse(await readFile(bindingFile, "utf8"));
+      await writeFile(
+        bindingFile,
+        `${JSON.stringify({ ...binding, ...override })}\n`,
+        { mode: 0o600 },
+      );
+      await expect(
+        MutationJournal.open({ directory, apiUrl: API_URL, appId: APP_ID }),
+      ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+      expect(JSON.parse(await readFile(witnessFile, "utf8"))).toEqual(written);
+    }
+
+    // 6. Unsafe mode or symlinked binding.json on POSIX.
+    if (process.platform !== "win32") {
+      const { directory, witnessFile, original, shiftedDev } = await setupShifted();
+      const written = {
+        ...original,
+        rootDev: shiftedDev,
+        entriesDev: shiftedDev,
+        locksDev: shiftedDev,
+      };
+      await writeFile(witnessFile, `${JSON.stringify(written)}\n`, { mode: 0o600 });
+      await chmod(path.join(directory, "binding.json"), 0o644);
+      await expect(
+        MutationJournal.open({ directory, apiUrl: API_URL, appId: APP_ID }),
+      ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+      expect(JSON.parse(await readFile(witnessFile, "utf8"))).toEqual(written);
+
+      const second = await setupShifted();
+      const writtenSecond = {
+        ...second.original,
+        rootDev: second.shiftedDev,
+        entriesDev: second.shiftedDev,
+        locksDev: second.shiftedDev,
+      };
+      await writeFile(second.witnessFile, `${JSON.stringify(writtenSecond)}\n`, {
+        mode: 0o600,
+      });
+      const bindingFile = path.join(second.directory, "binding.json");
+      const target = path.join(second.root, "copied-binding.json");
+      await writeFile(target, await readFile(bindingFile, "utf8"), { mode: 0o600 });
+      await rm(bindingFile);
+      await symlink(target, bindingFile);
+      await expect(
+        MutationJournal.open({
+          directory: second.directory,
+          apiUrl: API_URL,
+          appId: APP_ID,
+        }),
+      ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+      expect(JSON.parse(await readFile(second.witnessFile, "utf8"))).toEqual(
+        writtenSecond,
+      );
+
+      // 7. Hardlinked binding.json (nlink > 1) on POSIX.
+      const third = await setupShifted();
+      const writtenThird = {
+        ...third.original,
+        rootDev: third.shiftedDev,
+        entriesDev: third.shiftedDev,
+        locksDev: third.shiftedDev,
+      };
+      await writeFile(third.witnessFile, `${JSON.stringify(writtenThird)}\n`, {
+        mode: 0o600,
+      });
+      await link(
+        path.join(third.directory, "binding.json"),
+        path.join(third.root, "hardlinked-binding.json"),
+      );
+      await expect(
+        MutationJournal.open({
+          directory: third.directory,
+          apiUrl: API_URL,
+          appId: APP_ID,
+        }),
+      ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+      expect(JSON.parse(await readFile(third.witnessFile, "utf8"))).toEqual(
+        writtenThird,
+      );
+    }
+  });
+
+  it.runIf(process.platform === "linux")(
+    "never auto-reanchors a uniform st_dev-only mismatch when requireMountPoint is true",
+    async () => {
+      const root = await temporaryDirectory();
+      const directory = path.join(root, "journal");
+      await mkdir(directory, { mode: 0o700 });
+      const realReadFile = fsPromises.readFile.bind(fsPromises);
+      const readFileSpy = vi
+        .spyOn(fsPromises, "readFile")
+        .mockImplementation(((target, ...rest) => {
+          if (target === "/proc/self/mountinfo") {
+            return Promise.resolve(
+              `31 23 0:27 / ${directory} rw,relatime - ext4 /dev/test rw\n`,
+            );
+          }
+          return (realReadFile as (...args: unknown[]) => unknown)(
+            target,
+            ...rest,
+          );
+        }) as typeof fsPromises.readFile);
+
+      try {
+        await MutationJournal.open({
+          directory,
+          apiUrl: API_URL,
+          appId: APP_ID,
+          requireMountPoint: true,
+        });
+        const witnessFile = path.join(directory, ".identity.json");
+        const original = JSON.parse(await readFile(witnessFile, "utf8"));
+        const shiftedDev = String(Number(original.rootDev) + 777);
+        const remountedWitness = {
+          ...original,
+          rootDev: shiftedDev,
+          entriesDev: shiftedDev,
+          locksDev: shiftedDev,
+        };
+        await writeFile(witnessFile, `${JSON.stringify(remountedWitness)}\n`, {
+          mode: 0o600,
+        });
+
+        await expect(
+          MutationJournal.open({
+            directory,
+            apiUrl: API_URL,
+            appId: APP_ID,
+            requireMountPoint: true,
+          }),
+        ).rejects.toMatchObject({ code: "MUTATION_JOURNAL_ROOT_CHANGED" });
+        expect(JSON.parse(await readFile(witnessFile, "utf8"))).toEqual(
+          remountedWitness,
+        );
+      } finally {
+        readFileSpy.mockRestore();
+      }
+    },
+  );
 });

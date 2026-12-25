@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { classifyComputeError } from "@opencloud/contracts/containers";
+import {
+  classifyComputeError,
+  computeInstanceDiagnosticsSchema,
+} from "@opencloud/contracts/containers";
 import { ApiError, OpenCloudClient } from "./api-client.js";
 import { computeInput, computeJson, computeKey, computeLogBody, computeQuery, controlGeneration, logSurface, workerReplicas } from "./compute.js";
 import { isReportableFailure } from "./error-reports.js";
 import { structuredCliError } from "./owner-parity.js";
-import { computeInstanceDiagnosticsSchema } from "../vendor/contracts/src/compute-observation.js";
 
 const now = "2026-11-19T12:00:00.000Z";
 const usage = {

@@ -1,12 +1,16 @@
 export * from "@opencloud/control-plane-client";
-import { OpenCloudClient as PlatformClient, type CallOptions, type ClientOptions } from "@opencloud/control-plane-client";
+import {
+  apiErrorFromResponse,
+  OpenCloudClient as PlatformClient,
+  type CallOptions,
+  type ClientOptions,
+} from "@opencloud/control-plane-client";
 import {
   controlPlaneOperations,
   type ControlPlaneOperationId,
   type ControlPlaneOperationInput,
   type ControlPlaneOperationOutput,
 } from "@opencloud/contracts/control-plane";
-import { apiErrorFromResponse } from "../vendor/control-plane-client/src/errors.js";
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";

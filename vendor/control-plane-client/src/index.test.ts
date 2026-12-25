@@ -44,6 +44,13 @@ describe("OpenCloudClient", () => {
       Buffer.from("archive"),
       "upload-key",
     );
+    await client.uploadDeployment(
+      "11111111-1111-4111-8111-111111111111",
+      { schemaVersion: 3 },
+      Buffer.from("archive"),
+      "upload-key-with-description",
+      { description: "Add export button" },
+    );
 
     expect(fetcher.mock.calls[0]?.[0]).toBe("https://api.opencloud.ai/v1/apps");
     expect(fetcher.mock.calls[0]?.[1]).toMatchObject({
@@ -64,6 +71,13 @@ describe("OpenCloudClient", () => {
     );
     expect((upload?.body as FormData).get("manifest")).toBe(
       JSON.stringify({ schemaVersion: 3 }),
+    );
+    expect((upload?.body as FormData).get("description")).toBeNull();
+
+    const uploadWithDescription = fetcher.mock.calls[2]?.[1];
+    expect(uploadWithDescription?.body).toBeInstanceOf(FormData);
+    expect((uploadWithDescription?.body as FormData).get("description")).toBe(
+      "Add export button",
     );
   });
 

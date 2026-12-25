@@ -280,10 +280,36 @@ function callerCausedRelease(cause: Record<string, unknown> | undefined): boolea
 }
 
 /**
+ * Local filesystem out-of-space and quota errors are conditions on the
+ * caller's machine or sandbox, not faults in the CLI or OpenCloud.
+ */
+const LOCAL_ENVIRONMENT_ERROR_CODES = new Set(["ENOSPC", "EDQUOT"]);
+
+function isLocalEnvironmentError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current && typeof current === "object"; depth += 1) {
+    if (current instanceof ApiError) return false;
+    const candidate = current as { code?: unknown; cause?: unknown; errors?: unknown };
+    if (
+      typeof candidate.code === "string" &&
+      LOCAL_ENVIRONMENT_ERROR_CODES.has(candidate.code)
+    ) {
+      return true;
+    }
+    const first = Array.isArray(candidate.errors) ? candidate.errors[0] : undefined;
+    current = candidate.cause ?? first;
+  }
+  const cause = errorCause(error);
+  if (cause && LOCAL_ENVIRONMENT_ERROR_CODES.has(cause.code)) return true;
+  return LOCAL_ENVIRONMENT_ERROR_CODES.has(String(structuredCliError(error).error.code));
+}
+
+/**
  * A failure is reported when the CLI itself failed, OpenCloud answered 5xx
  * or not at all, or a durable operation failed or has an unknown outcome.
- * API 4xx answers, usage errors, a missing login, an invalid manifest and
- * cancelled operations are outcomes for the caller, not faults.
+ * API 4xx answers, usage errors, a missing login, an invalid manifest,
+ * cancelled operations and local disk-space/quota exhaustion are outcomes
+ * for the caller, not faults.
  */
 export function isReportableFailure(error: unknown): boolean {
   if (isCommanderError(error) || isCallerFailure(error)) return false;
@@ -299,6 +325,7 @@ export function isReportableFailure(error: unknown): boolean {
   if (error instanceof OperationTerminalError) {
     return error.operation.state === "failed" && !callerCausedRelease(error.deployment?.error);
   }
+  if (isLocalEnvironmentError(error)) return false;
   return !CALLER_OUTCOME_CODES.has(String(structuredCliError(error).error.code));
 }
 
@@ -1069,8 +1096,14 @@ export class ErrorReporter {
    */
   reportCrash(error: unknown, origin: string): ReportOutcome {
     try {
-      // A closed output pipe, as in `opencloud app list | head -1`, is not a fault.
-      if (record(error)?.code === "EPIPE") return "not_reportable";
+      // A closed output pipe, as in `opencloud app list | head -1`, or a full
+      // local disk/quota is not a fault.
+      if (
+        record(error)?.code === "EPIPE" ||
+        (!(error instanceof ApiError) && isLocalEnvironmentError(error))
+      ) {
+        return "not_reportable";
+      }
       const prepared = this.prepare(error, "cli_crash", origin);
       if (typeof prepared === "string") return prepared;
       const { settings, apiUrl, token, body } = prepared;

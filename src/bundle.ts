@@ -1,22 +1,28 @@
 import path from "node:path";
 import {
-  buildBundle as buildVendoredBundle,
+  buildBundle as buildPackageBundle,
   type BuiltBundle,
   type BundleOptions,
 } from "@opencloud/bundler";
 import type { OpenCloudManifest } from "@opencloud/contracts";
 import { sdkVersionAtLeast } from "@opencloud/contracts";
-import { CONTAINER_SDK_VERSION, DEFAULT_SDK_VERSION, withUnpinnedSdkVersion } from "./sdk-version.js";
+import { CONTAINER_SDK_VERSION, DEFAULT_SDK_VERSION } from "./sdk-version.js";
 
 export * from "@opencloud/bundler";
 
 /**
- * The vendored bundler's buildBundle, with the CLI choosing the SDK version a
- * manifest that pins none gets (SDK 2.10.0; see ./sdk-version.ts). A pinned
- * version is never changed.
+ * The bundler's buildBundle, with the CLI choosing the SDK version a manifest
+ * that pins none gets (SDK 2.10.0; see ./sdk-version.ts). A pinned version is
+ * never changed.
  */
-export async function buildBundle(directory: string, options: BundleOptions = {}): Promise<BuiltBundle> {
-  return withUnpinnedSdkVersion(DEFAULT_SDK_VERSION, () => buildVendoredBundle(directory, options));
+export async function buildBundle(
+  directory: string,
+  options: BundleOptions = {},
+): Promise<BuiltBundle> {
+  return buildPackageBundle(directory, {
+    ...options,
+    defaultSdkVersion: options.defaultSdkVersion ?? DEFAULT_SDK_VERSION,
+  });
 }
 
 /** A warning this CLI adds to the bundler's, in the same shape. */

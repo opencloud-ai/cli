@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isoTimestampSchema } from "./identifiers.js";
-import { agentReasoningOptionsSchema } from "./reasoning.js";
+import { agentReasoningOptionsSchema, agentReasoningVariantSchema } from "./reasoning.js";
 
 /**
  * Provider and model choices (docs/product/ai-capacity/PROVIDERS-AND-MODELS.md).
@@ -13,7 +13,7 @@ import { agentReasoningOptionsSchema } from "./reasoning.js";
  */
 
 /** The API that serves a model. The same model may be reachable through two. */
-export const aiModelProviderSchema = z.enum(["openai", "anthropic", "openrouter"]);
+export const aiModelProviderSchema = z.enum(["openai", "anthropic", "openrouter", "google"]);
 export type AiModelProvider = z.infer<typeof aiModelProviderSchema>;
 
 /** A provider-native model id, e.g. `gpt-5.6-sol` or `moonshotai/kimi-k3`. */
@@ -25,13 +25,13 @@ export const aiNativeModelIdSchema = z
 
 /**
  * `provider/model`, split at the first slash:
- * `openai/gpt-5.6-sol`, `openrouter/moonshotai/kimi-k3`.
+ * `openai/gpt-5.6-sol`, `google/gemini-2.5-flash`, `openrouter/moonshotai/kimi-k3`.
  */
 export const aiQualifiedModelIdSchema = z
   .string()
   .min(3)
   .max(220)
-  .regex(/^(openai|anthropic|openrouter)\/[a-z0-9][a-z0-9._:/-]*$/);
+  .regex(/^(openai|anthropic|openrouter|google)\/[a-z0-9][a-z0-9._:/-]*$/);
 
 export interface AiModelRef {
   provider: AiModelProvider;
@@ -109,6 +109,8 @@ export const aiModelProblemCodeSchema = z.enum([
   "budget_reached",
   "model_off",
   "model_not_enabled",
+  /** The installation can't serve this model right now (its own provider account is unavailable or out of capacity). Not the person's credit. */
+  "capacity_unavailable",
   "no_engine",
   "trial_ended",
 ]);
@@ -131,6 +133,14 @@ export const aiModelPriceSchema = z
   })
   .strict();
 
+export const aiModelSupersededBySchema = z
+  .object({
+    model: aiQualifiedModelIdSchema,
+    label: z.string().trim().min(1).max(200),
+  })
+  .strict();
+export type AiModelSupersededBy = z.infer<typeof aiModelSupersededBySchema>;
+
 export const aiModelPickerOptionSchema = z
   .object({
     choice: aiModelChoiceSchema,
@@ -140,6 +150,16 @@ export const aiModelPickerOptionSchema = z
     problem: aiModelProblemSchema.nullable(),
     /** OpenCode's per-model choices; absent on native/legacy engines. */
     reasoning: agentReasoningOptionsSchema.optional(),
+    /**
+     * For included options whose credit policy restricts which wallet buckets can fund them:
+     * `topup_only` means only prepaid top-up credit pays (restricted free/plan credit cannot);
+     * `promo_or_topup` means promotional or prepaid credit pays (starter/plan credit cannot).
+     */
+    includedFunding: z.enum(["any_credit", "promo_or_topup", "topup_only"]).optional(),
+    /** Present when a newer runnable model of the same tier is offered on the same source. */
+    supersededBy: aiModelSupersededBySchema.optional(),
+    /** True when the model belongs to an older generation and should fold behind "Older models". */
+    olderGeneration: z.boolean().optional(),
   })
   .strict();
 export type AiModelPickerOption = z.infer<typeof aiModelPickerOptionSchema>;
@@ -180,9 +200,26 @@ export const aiAutomaticStatusSchema = z
     choice: aiModelChoiceSchema.nullable(),
     label: aiChoiceLabelSchema.nullable(),
     problem: aiModelProblemSchema.nullable(),
+    /** Effective reasoning level or OpenCode variant, when set. */
+    reasoningEffort: agentReasoningVariantSchema.nullable().optional(),
   })
   .strict();
 export type AiAutomaticStatus = z.infer<typeof aiAutomaticStatusSchema>;
+
+/**
+ * Notice when a chat or new-chat default was auto-upgraded from an older
+ * same-tier model on the same source.
+ */
+export const aiModelUpgradedFromSchema = z
+  .object({
+    choice: aiModelChoiceSchema,
+    label: z.string().trim().min(1).max(200),
+    /** True when the previous model is still runnable on the same source for 1-click revert. */
+    canRevert: z.boolean(),
+    reason: z.enum(["new_version", "retired"]),
+  })
+  .strict();
+export type AiModelUpgradedFrom = z.infer<typeof aiModelUpgradedFromSchema>;
 
 /**
  * `GET /v1/agent-models?appId=&threadId=` (Agent browser API): what the
@@ -196,6 +233,8 @@ export const agentModelPickerSchema = z
     defaultChoice: aiModelChoiceSchema.nullable(),
     /** The thread's own pick, when it has one. */
     threadChoice: aiModelChoiceSchema.nullable(),
+    /** Present when `threadChoice` (or `defaultChoice` on a new chat) was auto-upgraded. */
+    upgradedFrom: aiModelUpgradedFromSchema.nullable().optional(),
     /** Personal app admins choose for their messages, without changing the shared thread. */
     selectionScope: z.enum(["conversation", "participant"]).optional(),
     ownerSharingAllowed: z.boolean().optional(),
@@ -268,3 +307,29 @@ export function describeAgentAutomaticFailure(failure: AgentAutomaticFailure): s
       return `AI calls from the app's code are failing: ${failure.failedCalls} failed. They need ${model}: ${failure.reason.message}. No other provider was tried.`;
   }
 }
+
+/**
+ * The control plane moved an app to another workspace (decision 0035, D30).
+ * The Agent service clears the App → AI pin, which named the old workspace's
+ * provider or a person's consent given there, so automatic tasks follow the
+ * chat again. Idempotent per operation; it never grants anything.
+ */
+export const agentAppWorkspaceMoveRequestSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    appId: z.uuid(),
+    operationId: z.uuid(),
+  })
+  .strict();
+export type AgentAppWorkspaceMoveRequest = z.infer<typeof agentAppWorkspaceMoveRequestSchema>;
+
+export const agentAppWorkspaceMoveResultSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    appId: z.uuid(),
+    operationId: z.uuid(),
+    /** Whether a pinned model was cleared now; false when none was pinned. */
+    automaticPinCleared: z.boolean(),
+  })
+  .strict();
+export type AgentAppWorkspaceMoveResult = z.infer<typeof agentAppWorkspaceMoveResultSchema>;

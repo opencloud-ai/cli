@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  agentReasoningVariantSchema,
   aiAutomaticStatusSchema,
   aiChoiceLabelSchema,
   aiModelChoiceSchema,
@@ -96,8 +97,21 @@ export const aiIncludedStateSchema = z.object({
   }).strict(),
   credit: z.object({
     remainingNanodollars: nanodollars,
+    totalNanodollars: nanodollars.optional(),
+    usedNanodollars: nanodollars.optional(),
     nextExpiresAt: timestamp.nullable(),
   }).strict().nullable(),
+}).strict();
+
+const agentTaskName = z.string().regex(/^[a-z][a-z0-9-]{0,62}$/);
+
+/** Per-task provider, model and reasoning override for one manifest-defined Agent task. */
+export const appAiTaskOverrideSchema = z.object({
+  taskName: agentTaskName,
+  choice: aiModelChoiceSchema,
+  reasoningEffort: agentReasoningVariantSchema.nullable(),
+  effective: aiAutomaticStatusSchema,
+  updatedAt: timestamp.nullable().optional(),
 }).strict();
 
 /**
@@ -108,6 +122,8 @@ export const aiIncludedStateSchema = z.object({
 export const appAiAutomaticSchema = z.object({
   mode: z.enum(["follow_chat", "fixed"]),
   fixed: aiModelChoiceSchema.nullable(),
+  /** Pinned reasoning effort when mode is `fixed`; null uses the model default. */
+  reasoningEffort: agentReasoningVariantSchema.nullable().optional(),
   /** The latest pick in the app's canonical chat, shown even while a pin wins. */
   chat: z.object({
     choice: aiModelChoiceSchema,
@@ -118,14 +134,37 @@ export const appAiAutomaticSchema = z.object({
   effective: aiAutomaticStatusSchema,
   /** Models an editor can pin, grouped by provider. */
   options: z.array(aiModelPickerGroupSchema).max(100),
+  /** Native reasoning effort choices for models without engine-specific variants. */
+  reasoningEfforts: z
+    .array(z.object({ id: agentReasoningVariantSchema, label: z.string().trim().min(1).max(100) }).strict())
+    .max(20)
+    .optional(),
+  /** Installation default reasoning effort when none is pinned. */
+  defaultReasoningEffort: agentReasoningVariantSchema.optional(),
+  /** Per-task overrides for manifest-defined Agent tasks. */
+  taskOverrides: z.array(appAiTaskOverrideSchema).max(50).optional(),
 }).strict();
 
 export const updateAppAiAutomaticRequestSchema = z.object({
   expectedVersion: z.number().int().positive(),
   mode: z.enum(["follow_chat", "fixed"]),
   fixed: aiModelChoiceSchema.nullable(),
+  reasoningEffort: agentReasoningVariantSchema.nullable().optional(),
 }).strict().refine((value) => (value.mode === "fixed") === (value.fixed !== null), {
   message: "A fixed model is required exactly when the mode is fixed",
+}).refine((value) => value.mode === "fixed" || value.reasoningEffort == null, {
+  message: "Reasoning effort can only be set when pinning a specific model",
+});
+
+export const updateAppAiTaskOverrideRequestSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+  mode: z.enum(["inherit", "fixed"]),
+  fixed: aiModelChoiceSchema.nullable(),
+  reasoningEffort: agentReasoningVariantSchema.nullable().optional(),
+}).strict().refine((value) => (value.mode === "fixed") === (value.fixed !== null), {
+  message: "A fixed model is required exactly when overriding a task",
+}).refine((value) => value.mode === "fixed" || value.reasoningEffort == null, {
+  message: "Reasoning effort can only be set when overriding a task",
 });
 
 /**
@@ -225,8 +264,8 @@ export const reorderOrganisationAiAccountsRequestSchema = z.object({
   connectionIds: z.array(uuid).min(1).max(50),
 }).strict();
 
-/** `provider/model`, e.g. `anthropic/claude-haiku-5-5`. */
-const usageModel = z.string().min(3).max(220).regex(/^(openai|anthropic|openrouter)\/[a-z0-9][a-z0-9._:/-]*$/);
+/** `provider/model`, e.g. `anthropic/claude-haiku-5-5` or `google/gemini-2.5-flash`. */
+const usageModel = z.string().min(3).max(220).regex(/^(openai|anthropic|openrouter|google)\/[a-z0-9][a-z0-9._:/-]*$/);
 
 export const aiUsageRowSchema = z.object({
   kind: aiWorkKindSchema,
@@ -279,6 +318,12 @@ export const appAiUsageQuerySchema = z.object({
   to: calendarDate.optional(),
 }).strict();
 
+export const organisationAiUsageQuerySchema = z.object({
+  /** Both or neither: an inclusive range of at most 366 days. */
+  from: calendarDate.optional(),
+  to: calendarDate.optional(),
+}).strict();
+
 export const organisationAiUsageSchema = z.object({
   schemaVersion: z.literal(1),
   organisationId: uuid,
@@ -321,6 +366,8 @@ export type AppAiSharedEntry = z.infer<typeof appAiSharedEntrySchema>;
 export type AppAiNextSource = z.infer<typeof appAiNextSourceSchema>;
 export type AiBudgetLine = z.infer<typeof aiBudgetLineSchema>;
 export type AiIncludedState = z.infer<typeof aiIncludedStateSchema>;
+export type AppAiTaskOverride = z.infer<typeof appAiTaskOverrideSchema>;
+export type UpdateAppAiTaskOverrideRequest = z.infer<typeof updateAppAiTaskOverrideRequestSchema>;
 export type AppAiSetup = z.infer<typeof appAiSetupSchema>;
 export type UpdateAppAiSetupRequest = z.infer<typeof updateAppAiSetupRequestSchema>;
 export type AppAiUsage = z.infer<typeof appAiUsageSchema>;

@@ -28,12 +28,41 @@ describe("browser OpenCloudClient", () => {
     const fetcher = vi.fn(async () => Response.json(directory));
     const client = browser(fetcher as typeof fetch);
     await expect(client.call("setOrganisationMemberRole", {
-      organisationId, userId, body: { role: "member" },
+      workspaceId: organisationId, userId, body: { role: "member" },
     }, { idempotencyKey: "membership-change-1" })).resolves.toEqual(directory);
     const [url, init] = fetcher.mock.calls[0]!;
-    expect(url).toBe(`https://dashboard.opencloud.test/v1/organisations/${organisationId}/members/${userId}`);
+    expect(url).toBe(`https://dashboard.opencloud.test/v1/workspaces/${organisationId}/members/${userId}`);
     expect(init).toMatchObject({ method: "PUT", credentials: "same-origin", body: '{"role":"member"}' });
     expect(new Headers(init?.headers).get("idempotency-key")).toBe("membership-change-1");
+  });
+
+  it("serializes optional createAppPreviewLaunch returnPath in the HTTP JSON body", async () => {
+    const appId = "11111111-1111-4111-8111-111111111111";
+    const launchResponse = {
+      mode: "handoff" as const,
+      launchUrl: "https://cad.ocai.test/_opencloud/domain-sign-in/preview-launch?token=tok",
+      expiresAt: "2026-12-21T18:00:00.000Z",
+    };
+    const fetcher = vi.fn(async () => Response.json(launchResponse));
+    const client = browser(fetcher as typeof fetch);
+
+    await expect(
+      client.call("createAppPreviewLaunch", {
+        appId,
+        body: { returnPath: "/cad?oc_ext_embed=1&oc_ext_chat=conv-1" },
+      }),
+    ).resolves.toEqual(launchResponse);
+    const [urlWithBody, initWithBody] = fetcher.mock.calls[0]!;
+    expect(urlWithBody).toBe(`https://dashboard.opencloud.test/v1/apps/${appId}/preview-launch`);
+    expect(initWithBody).toMatchObject({
+      method: "POST",
+      credentials: "same-origin",
+      body: JSON.stringify({ returnPath: "/cad?oc_ext_embed=1&oc_ext_chat=conv-1" }),
+    });
+
+    await expect(client.call("createAppPreviewLaunch", { appId })).resolves.toEqual(launchResponse);
+    const [, initWithoutBody] = fetcher.mock.calls[1]!;
+    expect(initWithoutBody?.body).toBeUndefined();
   });
 
   it("reads a bounded text preview of raw bytes and stops reading there", async () => {
@@ -67,6 +96,10 @@ describe("browser OpenCloudClient", () => {
       { code: "FILE_NOT_FOUND", message: "File not found" }, { status: 404 },
     )) as typeof fetch);
     await expect(missing.readText("/v1/file", { maxBytes: 20 })).rejects.toBeInstanceOf(ApiError);
+
+    const binary = browser(vi.fn(async () => new Response(new Uint8Array([137, 80, 78, 71]))) as typeof fetch);
+    expect(new Uint8Array(await binary.readBytes("/v1/file"))).toEqual(new Uint8Array([137, 80, 78, 71]));
+    await expect(missing.readBytes("/v1/file")).rejects.toBeInstanceOf(ApiError);
   });
 
   it("binds the native fetch default to the browser global", async () => {

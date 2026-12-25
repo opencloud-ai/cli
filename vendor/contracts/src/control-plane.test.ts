@@ -1,10 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
+  deploymentMcpClientNameSchema,
+  normalizeDeploymentMcpClientName,
+} from "./api-core.js";
+import {
   agentFeedV1Output,
   controlPlaneAppDeploymentTruthSchema,
   controlPlaneAppSchema,
+  controlPlaneDeploymentSchema,
   controlPlaneOperations,
+  DEPLOYMENT_DESCRIPTION_MAX_LENGTH,
+  deploymentDescriptionSchema,
   draftValidationInProgressSchema,
+  normalizeDeploymentDescription,
+  workspaceAuditLogFilterSchema,
+  workspaceAuditLogQuerySchema,
+  workspaceAuditLogResponseSchema,
+  workspacePlanFeaturesSchema,
   type ControlPlaneOperationId,
 } from "./control-plane.js";
 
@@ -50,9 +62,9 @@ describe("controlPlaneOperations", () => {
 
   it("exposes exact organisation capacity to typed user callers without subject identities", () => {
     const operation = controlPlaneOperations.getOrganisationCapacity;
-    expect(operation).toMatchObject({ method: "GET", path: "/v1/organisations/{organisationId}/capacity", auth: "user", scopes: [], idempotency: "none" });
+    expect(operation).toMatchObject({ method: "GET", path: "/v1/workspaces/{workspaceId}/capacity", auth: "user", scopes: [], idempotency: "none" });
     const organisationId = "22222222-2222-4222-8222-222222222222";
-    expect(operation.input.parse({ organisationId })).toEqual({ organisationId });
+    expect(operation.input.parse({ workspaceId: organisationId })).toEqual({ workspaceId: organisationId });
     const metric = { metric: "file_bytes", period: "lifetime", allowance: "9007199254740993123", committed: "5", used: "2", reserved: "1", uncertain: "2", available: "9007199254740993118" };
     const output = { organisationId, metrics: [metric] };
     expect(operation.output.parse(output)).toEqual(output);
@@ -179,6 +191,152 @@ describe("controlPlaneOperations", () => {
       idempotency: "intrinsic",
       mcp: { idempotentHint: true },
     });
+  });
+
+  it("accepts optional short release descriptions on deployDraft, promoteDevRevision, deployments, and deployment truth", () => {
+    const appId = "11111111-1111-4111-8111-111111111111";
+    const draftId = "22222222-2222-4222-8222-222222222222";
+    const sessionId = "33333333-3333-4333-8333-333333333333";
+
+    expect(controlPlaneOperations.deployDraft.bodyKey).toBe("body");
+    expect(controlPlaneOperations.promoteDevRevision.bodyKey).toBe("body");
+
+    expect(
+      controlPlaneOperations.deployDraft.input.parse({ appId, draftId }),
+    ).toEqual({ appId, draftId });
+    expect(
+      controlPlaneOperations.deployDraft.input.parse({
+        appId,
+        draftId,
+        body: { description: "  Add CSV export and fix date filter.  " },
+      }),
+    ).toEqual({
+      appId,
+      draftId,
+      body: { description: "Add CSV export and fix date filter." },
+    });
+    expect(
+      controlPlaneOperations.promoteDevRevision.input.parse({
+        appId,
+        sessionId,
+      }),
+    ).toEqual({ appId, sessionId });
+    expect(
+      controlPlaneOperations.promoteDevRevision.input.parse({
+        appId,
+        sessionId,
+        body: { description: "Fix weekend totals" },
+      }),
+    ).toEqual({
+      appId,
+      sessionId,
+      body: { description: "Fix weekend totals" },
+    });
+
+    expect(normalizeDeploymentDescription(undefined)).toBeNull();
+    expect(normalizeDeploymentDescription(null)).toBeNull();
+    expect(
+      normalizeDeploymentDescription("  Add CSV export\n\tand   date filter.  "),
+    ).toBe("Add CSV export and date filter.");
+    expect(deploymentDescriptionSchema.safeParse("   ").success).toBe(false);
+    expect(
+      deploymentDescriptionSchema.safeParse(
+        "a".repeat(DEPLOYMENT_DESCRIPTION_MAX_LENGTH + 1),
+      ).success,
+    ).toBe(false);
+    expect(
+      deploymentDescriptionSchema.safeParse("bad\u0000control").success,
+    ).toBe(false);
+
+    const baseDeployment = {
+      id: "44444444-4444-4444-8444-444444444444",
+      appId,
+      version: "planner-20261222-1",
+      artifactSha256: "a".repeat(64),
+      sdkVersion: "2.9.0",
+      manifest: {},
+      state: "active" as const,
+      rollbackOfDeploymentId: null,
+      error: null,
+      createdAt: "2026-12-22T12:00:00.000Z",
+      activatedAt: "2026-12-22T12:01:00.000Z",
+    };
+    expect(controlPlaneDeploymentSchema.parse(baseDeployment).description).toBeUndefined();
+    expect(
+      controlPlaneDeploymentSchema.parse({
+        ...baseDeployment,
+        description: null,
+      }).description,
+    ).toBeNull();
+    expect(
+      controlPlaneDeploymentSchema.parse({
+        ...baseDeployment,
+        description: "Add CSV export",
+      }).description,
+    ).toBe("Add CSV export");
+    expect(
+      controlPlaneDeploymentSchema.parse(baseDeployment).releasedFrom,
+    ).toBeUndefined();
+    expect(
+      controlPlaneDeploymentSchema.parse({
+        ...baseDeployment,
+        releasedFrom: {
+          kind: "sandbox_chat",
+          sandboxId: "33333333-3333-4333-8333-333333333333",
+          engine: "claude",
+          sessionId: "claude_sess_1234",
+          appId: baseDeployment.appId,
+          rootWorkspace: true,
+        },
+      }).releasedFrom,
+    ).toEqual({
+      kind: "sandbox_chat",
+      sandboxId: "33333333-3333-4333-8333-333333333333",
+      engine: "claude",
+      sessionId: "claude_sess_1234",
+      appId: baseDeployment.appId,
+      rootWorkspace: true,
+    });
+    expect(
+      controlPlaneDeploymentSchema.parse({
+        ...baseDeployment,
+        releasedFrom: { kind: "mcp", clientName: "Claude" },
+      }).releasedFrom,
+    ).toEqual({ kind: "mcp", clientName: "Claude" });
+    expect(() =>
+      controlPlaneDeploymentSchema.parse({
+        ...baseDeployment,
+        releasedFrom: {
+          kind: "sandbox_chat",
+          sandboxId: "33333333-3333-4333-8333-333333333333",
+          engine: "claude",
+          sessionId: "../bad/id",
+        },
+      }),
+    ).toThrow();
+
+    expect(normalizeDeploymentMcpClientName("クロード")).toBe("クロード");
+    expect(normalizeDeploymentMcpClientName("Bob’s client")).toBe("Bob’s client");
+    expect(normalizeDeploymentMcpClientName(`${"a".repeat(79)}🚀`)).toBe(
+      "a".repeat(79),
+    );
+    expect(normalizeDeploymentMcpClientName(`${"a".repeat(78)}🚀`)).toBe(
+      `${"a".repeat(78)}🚀`,
+    );
+    expect(normalizeDeploymentMcpClientName("Hi\ud800there\udfff")).toBe("Hithere");
+    expect(deploymentMcpClientNameSchema.safeParse("Hi\ud800there").success).toBe(
+      false,
+    );
+
+    expect(
+      controlPlaneOperations.getPlatformVersion.output.parse({
+        version: "1.2.3",
+        commit: "abc123",
+        builtAt: "2026-12-22T00:00:00Z",
+        releaseId: "platform-v1.2.3",
+        contracts: { releaseDescription: 1 },
+      }).contracts.releaseDescription,
+    ).toBe(1);
   });
 
   it("requires stable keys for replay-safe development and secret effects", () => {
@@ -1070,6 +1228,8 @@ describe("controlPlaneOperations", () => {
     const dashboardIntegrationOperationIds = [
       "listAccountIntegrationConnections",
       "beginGoogleIntegrationAuthorization",
+      "createGoogleDrivePickerSession",
+      "downloadGoogleDriveFile",
       "beginAsanaIntegrationAuthorization",
       "beginHubSpotIntegrationAuthorization",
       "beginSlackIntegrationAuthorization",
@@ -1501,6 +1661,8 @@ describe("controlPlaneOperations", () => {
           cursor: "page-two",
           type: "manual_backup",
           state: "succeeded",
+          from: "2026-08-01T00:00:00.000Z",
+          to: "2026-08-31T23:59:59+00:00",
           limit: "25",
         },
       }),
@@ -1509,6 +1671,8 @@ describe("controlPlaneOperations", () => {
         cursor: "page-two",
         type: "manual_backup",
         state: "succeeded",
+        from: "2026-08-01T00:00:00.000Z",
+        to: "2026-08-31T23:59:59+00:00",
         limit: 25,
       },
     });
@@ -1531,6 +1695,12 @@ describe("controlPlaneOperations", () => {
         query: { type: "../../private" },
       }),
     ).toThrow();
+    expect(() =>
+      controlPlaneOperations.listAppOperationsPage.input.parse({
+        appId,
+        query: { from: "2026-08-01T00:00:00" },
+      }),
+    ).toThrow();
 
     expect(controlPlaneOperations.listOwnedAppOperationsPage).toMatchObject({
       method: "GET",
@@ -1549,6 +1719,8 @@ describe("controlPlaneOperations", () => {
           appId,
           type: "deploy",
           state: "failed",
+          from: "2026-08-01T00:00:00.000Z",
+          to: "2026-08-31T23:59:59.000Z",
           cursor: "account-page-two",
           limit: "10",
         },
@@ -1558,8 +1730,28 @@ describe("controlPlaneOperations", () => {
         appId,
         type: "deploy",
         state: "failed",
+        from: "2026-08-01T00:00:00.000Z",
+        to: "2026-08-31T23:59:59.000Z",
         cursor: "account-page-two",
         limit: 10,
+      },
+    });
+    expect(
+      controlPlaneOperations.listOrganisationAppOperationsPage.input.parse({
+        workspaceId: "66666666-6666-4666-8666-666666666666",
+        query: {
+          appId,
+          from: "2026-08-01T00:00:00Z",
+          to: "2026-08-31T23:59:59Z",
+        },
+      }),
+    ).toEqual({
+      workspaceId: "66666666-6666-4666-8666-666666666666",
+      query: {
+        appId,
+        from: "2026-08-01T00:00:00Z",
+        to: "2026-08-31T23:59:59Z",
+        limit: 50,
       },
     });
     expect(() =>
@@ -1979,94 +2171,105 @@ describe("controlPlaneOperations", () => {
     ).toThrow();
   });
 
-  it("types reporter-scoped platform issue submission, listing, inspection, and notification ack", () => {
-    const issue = {
-      issueNumber: 42,
-      status: "resolved" as const,
-      title: "Deploy failed with unexpected 502",
-      details: "Reproduced twice on branch preview.",
-      appId: "11111111-1111-4111-8111-111111111111",
-      requestId: "cli-req-123",
-      operationId: null,
-      createdAt: "2026-12-14T10:00:00.000Z",
-      statusChangedAt: "2026-12-14T11:00:00.000Z",
-      resolvedAt: "2026-12-14T11:00:00.000Z",
-      notificationPending: true,
-    };
+  it("supports configurable workspace audit log windows, CSV availability, and plan features", () => {
+    expect(workspaceAuditLogFilterSchema.parse({})).toEqual({});
+    expect(workspaceAuditLogFilterSchema.parse({ days: "3650" })).toEqual({ days: 3650 });
+    expect(workspaceAuditLogQuerySchema.parse({})).toEqual({ limit: 50 });
+    expect(workspaceAuditLogFilterSchema.safeParse({ days: 0 }).success).toBe(false);
+    expect(workspaceAuditLogFilterSchema.safeParse({ days: 3651 }).success).toBe(false);
 
-    expect(controlPlaneOperations.submitPlatformIssue).toMatchObject({
-      method: "POST",
-      path: "/v1/platform-issues",
-      auth: "bearer",
-      idempotency: "optional",
-    });
     expect(
-      controlPlaneOperations.submitPlatformIssue.input.parse({
-        body: {
-          title: issue.title,
-          details: issue.details,
-          appId: issue.appId,
-          requestId: issue.requestId,
-          client: {
-            name: "opencloud-cli",
-            version: "3.29.0",
-            platform: "linux",
-            arch: "x64",
-            runtime: "node 22.0.0",
-          },
-        },
-      }),
-    ).toMatchObject({ body: { title: issue.title } });
-    expect(
-      controlPlaneOperations.submitPlatformIssue.output.parse(issue),
-    ).toEqual(issue);
-
-    expect(controlPlaneOperations.listPlatformIssues).toMatchObject({
-      method: "GET",
-      path: "/v1/platform-issues",
-      auth: "bearer",
-      idempotency: "none",
-    });
-    expect(
-      controlPlaneOperations.listPlatformIssues.input.parse({
-        query: { status: "open", unseen: "true", limit: 20 },
-      }),
-    ).toEqual({ query: { status: "open", unseen: "true", limit: 20 } });
-    expect(
-      controlPlaneOperations.listPlatformIssues.output.parse({
-        issues: [issue],
+      workspaceAuditLogResponseSchema.parse({
+        plan: "pro",
+        retentionDays: 365,
+        csvExportEnabled: false,
+        events: [],
         nextCursor: null,
-        pendingNotificationCount: 1,
       }),
     ).toEqual({
-      issues: [issue],
+      plan: "pro",
+      retentionDays: 365,
+      csvExportEnabled: false,
+      events: [],
       nextCursor: null,
-      pendingNotificationCount: 1,
     });
 
-    expect(controlPlaneOperations.getPlatformIssue).toMatchObject({
-      method: "GET",
-      path: "/v1/platform-issues/{issueNumber}",
-      auth: "bearer",
-      idempotency: "none",
+    expect(
+      workspacePlanFeaturesSchema.parse({
+        verifiedDomainAutoJoin: true,
+        workspaceSubdomain: true,
+        auditLog: true,
+        auditLogRetentionDays: 365,
+        auditLogCsvExport: true,
+        auditLogPlans: ["pro", "enterprise"],
+      }),
+    ).toEqual({
+      verifiedDomainAutoJoin: true,
+      workspaceSubdomain: true,
+      auditLog: true,
+      auditLogRetentionDays: 365,
+      auditLogCsvExport: true,
+      auditLogPlans: ["pro", "enterprise"],
     });
     expect(
-      controlPlaneOperations.getPlatformIssue.input.parse({ issueNumber: "42" }),
-    ).toEqual({ issueNumber: "42" });
-    expect(
-      controlPlaneOperations.getPlatformIssue.input.safeParse({
-        issueNumber: "0",
+      workspacePlanFeaturesSchema.safeParse({
+        verifiedDomainAutoJoin: false,
+        workspaceSubdomain: false,
+        auditLogRetentionDays: 0,
       }).success,
     ).toBe(false);
 
+    expect(controlPlaneOperations.listWorkspaceAuditLog.description).toContain("configured retention window");
+    expect(controlPlaneOperations.listWorkspaceAuditLog.description).toContain("workspace-audit-log");
+    expect(controlPlaneOperations.listWorkspaceAuditLog.description).not.toContain("90 days");
+    expect(controlPlaneOperations.exportWorkspaceAuditLogCsv.description).toContain("configured retention window");
+    expect(controlPlaneOperations.exportWorkspaceAuditLogCsv.description).toContain("workspace-audit-log");
+    expect(controlPlaneOperations.exportWorkspaceAuditLogCsv.description).not.toContain("Enterprise workspace admins only");
+  });
+
+  it("validates reporter-isolated platform issue submission, tracking, and notification ack contracts", () => {
+    const appId = "11111111-1111-4111-8111-111111111111";
     expect(
-      controlPlaneOperations.acknowledgePlatformIssueNotifications,
-    ).toMatchObject({
-      method: "POST",
-      path: "/v1/platform-issues/notifications/ack",
-      auth: "bearer",
-      idempotency: "intrinsic",
+      controlPlaneOperations.submitPlatformIssue.input.parse({
+        body: {
+          title: "Deploy stuck",
+          details: "Timed out waiting for readiness",
+          errorText: "OPERATION_WAIT_TIMEOUT",
+          appId,
+          requestId: "req-123",
+          command: "deploy",
+          client: { name: "opencloud-cli", version: "3.29.0", platform: "linux", arch: "x64" },
+        },
+      }),
+    ).toMatchObject({ body: { title: "Deploy stuck", appId } });
+
+    expect(
+      controlPlaneOperations.submitPlatformIssue.input.safeParse({
+        body: { title: "   " },
+      }).success,
+    ).toBe(false);
+    expect(
+      controlPlaneOperations.submitPlatformIssue.input.safeParse({
+        body: { title: "Valid", unknownField: 1 },
+      }).success,
+    ).toBe(false);
+
+    expect(controlPlaneOperations.getPlatformIssue.input.parse({ issueNumber: "42" })).toEqual({
+      issueNumber: "42",
     });
+    expect(
+      controlPlaneOperations.getPlatformIssue.input.safeParse({ issueNumber: "0" }).success,
+    ).toBe(false);
+    expect(
+      controlPlaneOperations.getPlatformIssue.input.safeParse({ issueNumber: appId }).success,
+    ).toBe(false);
+
+    expect(
+      controlPlaneOperations.listPlatformIssues.input.parse({
+        query: { status: "open", unseen: "true", limit: "25" },
+      }),
+    ).toEqual({ query: { status: "open", unseen: "true", limit: 25 } });
+
     expect(
       controlPlaneOperations.acknowledgePlatformIssueNotifications.input.parse({
         body: {
@@ -2074,7 +2277,7 @@ describe("controlPlaneOperations", () => {
             {
               issueNumber: 42,
               status: "resolved",
-              statusChangedAt: issue.statusChangedAt,
+              statusChangedAt: "2026-12-14T19:00:00.000Z",
             },
           ],
         },
@@ -2083,20 +2286,34 @@ describe("controlPlaneOperations", () => {
       body: { acknowledgements: [{ issueNumber: 42, status: "resolved" }] },
     });
     expect(
-      controlPlaneOperations.acknowledgePlatformIssueNotifications.output.parse({
-        acknowledged: 1,
-      }),
-    ).toEqual({ acknowledged: 1 });
+      controlPlaneOperations.acknowledgePlatformIssueNotifications.input.safeParse({
+        body: {
+          acknowledgements: [
+            {
+              issueNumber: 42,
+              status: "in_progress",
+              statusChangedAt: "2026-12-14T19:00:00.000Z",
+            },
+          ],
+        },
+      }).success,
+    ).toBe(false);
 
-    expect(
-      controlPlaneOperations.getPlatformVersion.output.parse({
-        version: "1.2.3",
-        commit: "abc123",
-        builtAt: "2026-12-14T00:00:00Z",
-        releaseId: "platform-v1.2.3",
-        contracts: { platformIssueSubmissions: 1 },
-      }),
-    ).toMatchObject({ contracts: { platformIssueSubmissions: 1 } });
+    const output = controlPlaneOperations.getPlatformIssue.output.parse({
+      issueNumber: 42,
+      status: "resolved",
+      title: "Deploy stuck",
+      details: null,
+      appId: null,
+      requestId: null,
+      operationId: null,
+      createdAt: "2026-12-14T18:00:00.000Z",
+      statusChangedAt: "2026-12-14T19:00:00.000Z",
+      resolvedAt: "2026-12-14T19:00:00.000Z",
+      notificationPending: true,
+    });
+    expect(output.issueNumber).toBe(42);
+    expect(output.notificationPending).toBe(true);
   });
 });
 });

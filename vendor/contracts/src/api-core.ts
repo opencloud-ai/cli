@@ -11,7 +11,7 @@ export const appSlugSchema = z
   .min(3)
   .max(63)
   .regex(/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/)
-  .refine((slug) => !["api", "auth", "www"].includes(slug), {
+  .refine((slug) => !["api", "app", "auth", "www"].includes(slug), {
     message: "slug is reserved by OpenCloud",
   });
 export const appStateSchema = z.enum([
@@ -35,6 +35,178 @@ export const deploymentStateSchema = z.enum([
   "rolled_back",
   "deleted",
 ]);
+
+export const DEPLOYMENT_DESCRIPTION_MAX_LENGTH = 240;
+
+/**
+ * Optional short plain-text summary of what a release changes. Rejects
+ * non-whitespace ASCII control characters and caps length at 240 characters.
+ */
+export const deploymentDescriptionSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(DEPLOYMENT_DESCRIPTION_MAX_LENGTH)
+  .refine(
+    (value) => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value),
+    {
+      message: "Release description must be plain text without control characters",
+    },
+  );
+
+/** Normalizes an optional release description to a single-line plain-text summary. */
+export function normalizeDeploymentDescription(
+  value: string | null | undefined,
+): string | null {
+  if (value === undefined || value === null) return null;
+  const collapsed = value
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  return deploymentDescriptionSchema.parse(collapsed);
+}
+
+export const deploymentReleaseBodySchema = z.object({
+  description: deploymentDescriptionSchema
+    .describe(
+      "Optional short plain-text summary of what this release changes (up to 240 characters, no secrets or personal data).",
+    )
+    .optional(),
+});
+
+export const DEPLOYMENT_SANDBOX_SESSION_ID_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+
+export const deploymentSandboxEngineSchema = z.enum(["claude", "codex", "agy"]);
+export type DeploymentSandboxEngine = z.infer<typeof deploymentSandboxEngineSchema>;
+
+export const deploymentSandboxSessionIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(200)
+  .regex(
+    DEPLOYMENT_SANDBOX_SESSION_ID_PATTERN,
+    "Invalid sandbox session ID",
+  );
+
+export const DEPLOYMENT_MCP_CLIENT_NAME_MAX_LENGTH = 80;
+
+function stripLoneSurrogates(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value.slice(i, i + 2);
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      continue;
+    }
+    out += value[i]!;
+  }
+  return out;
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const deploymentMcpClientNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(DEPLOYMENT_MCP_CLIENT_NAME_MAX_LENGTH)
+  .refine(
+    (value) => !/[\u0000-\u001f\u007f]/.test(value) && !hasLoneSurrogate(value),
+    {
+      message:
+        "MCP client name must be valid Unicode plain text without control characters",
+    },
+  );
+
+export function normalizeDeploymentMcpClientName(
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = stripLoneSurrogates(value)
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || cleaned.toLowerCase() === "unknown") return null;
+  let bounded = "";
+  for (const cp of cleaned) {
+    if (bounded.length + cp.length > DEPLOYMENT_MCP_CLIENT_NAME_MAX_LENGTH) {
+      break;
+    }
+    bounded += cp;
+  }
+  const result = bounded.trimEnd();
+  if (!result || result.toLowerCase() === "unknown") return null;
+  return result;
+}
+
+/**
+ * Display-only origin describing where a release was submitted from.
+ * Chat-created releases record their originating chat (`hosted_agent` or
+ * `sandbox_chat`); all other releases record their source channel.
+ */
+export const deploymentReleasedFromSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("hosted_agent"),
+  }),
+  z.object({
+    kind: z.literal("sandbox_chat"),
+    sandboxId: z.uuid(),
+    engine: deploymentSandboxEngineSchema,
+    sessionId: deploymentSandboxSessionIdSchema,
+    appId: z.uuid().nullable().optional(),
+    workspaceId: z.uuid().nullable().optional(),
+    rootWorkspace: z.boolean().optional(),
+  }),
+  z.object({
+    kind: z.literal("sandbox"),
+    sandboxId: z.uuid(),
+  }),
+  z.object({
+    kind: z.literal("cli"),
+  }),
+  z.object({
+    kind: z.literal("mcp"),
+    clientName: deploymentMcpClientNameSchema.optional(),
+  }),
+  z.object({
+    kind: z.literal("api"),
+  }),
+  z.object({
+    kind: z.literal("dashboard"),
+  }),
+  z.object({
+    kind: z.literal("mobile"),
+  }),
+  z.object({
+    kind: z.literal("platform"),
+  }),
+]);
+export type DeploymentReleasedFrom = z.infer<typeof deploymentReleasedFromSchema>;
 export const operationStateSchema = z.enum([
   "queued",
   "running",

@@ -57,6 +57,8 @@ export const OPENCLOUD_CLI_COMMANDS = Object.freeze([
   "artifact-check",
   "auth",
   "backup",
+  "compute",
+  "containers",
   "cron",
   "data",
   "deploy",
@@ -65,8 +67,10 @@ export const OPENCLOUD_CLI_COMMANDS = Object.freeze([
   "draft",
   "file",
   "function",
+  "images",
   "init",
   "integration",
+  "issue",
   "jobs",
   "login",
   "logout",
@@ -77,17 +81,19 @@ export const OPENCLOUD_CLI_COMMANDS = Object.freeze([
   "operation",
   "pull",
   "secret",
+  "telemetry",
   "usage",
   "validate",
   "visitors",
+  "whoami",
+  "workspace",
 ] as const);
 
 /** The MCP tools whose names carry the brand's tool-name segment. */
 export function brandMcpToolNames(segment: string): {
-  readonly session: string;
   readonly connect: string;
 } {
-  return { session: `get_${segment}_session`, connect: `connect_${segment}` };
+  return { connect: `connect_${segment}` };
 }
 
 /** The SKILL.md front-matter name agent clients register the skill under. */
@@ -175,7 +181,6 @@ export function createBrandTextRenderer(
   const canonicalTools = brandMcpToolNames(canonical.mcpToolNameSegment);
   const tools = brandMcpToolNames(values.mcpToolNameSegment);
   rules.push(
-    identifierRule(canonicalTools.session, tools.session),
     identifierRule(canonicalTools.connect, tools.connect),
     identifierRule(canonical.mcpSkillResourceName, values.mcpSkillResourceName),
     identifierRule(

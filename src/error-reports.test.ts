@@ -209,6 +209,13 @@ describe("which failures are reported", () => {
       new MutationJournalError("MUTATION_OUTCOME_UNKNOWN", "unknown"),
       new MutationJournalError("CORRUPT_MUTATION_JOURNAL", "corrupt"),
       new ApiError(500, { code: "INTERNAL" }),
+      new ApiError(500, { code: "ENOSPC", message: "server disk full" }),
+      new Error("wrapped server disk full", {
+        cause: new ApiError(500, { code: "ENOSPC", message: "server disk full" }),
+      }),
+      new CliContractError("SERVER_FAILURE", "wrapped server quota", {
+        cause: new ApiError(500, { code: "EDQUOT", message: "server quota exceeded" }),
+      }),
       new ApiError(503, {}),
       new ApiError(409, { code: "OPERATION_FAILED", operation: { id: OPERATION_ID, state: "failed" } }),
       new TypeError("fetch failed", { cause: Object.assign(new Error("refused"), { code: "ECONNREFUSED" }) }),
@@ -242,6 +249,24 @@ describe("which failures are reported", () => {
       new CliContractError("DEV_VERIFICATION_FAILED", "the app failed"),
       new OperationTerminalError({ id: OPERATION_ID, state: "cancelled" }),
       callerFailure(new Error("No OpenCloud account login was found. Run opencloud login.")),
+      Object.assign(new Error("ENOSPC: no space left on device, copyfile '/src' -> '/tmp/bundle'"), {
+        code: "ENOSPC",
+        errno: -28,
+        syscall: "copyfile",
+      }),
+      Object.assign(new Error("EDQUOT: disk quota exceeded, write"), {
+        code: "EDQUOT",
+        errno: -122,
+        syscall: "write",
+      }),
+      new Error("bundle staging failed", {
+        cause: Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }),
+      }),
+      new CliContractError("BUNDLE_FAILED", "could not copy bundle", {
+        cause: Object.assign(new Error("EDQUOT: disk quota exceeded"), { code: "EDQUOT" }),
+      }),
+      new CliContractError("ENOSPC", "no space left on device"),
+      new CliContractError("EDQUOT", "disk quota exceeded"),
     ]) {
       expect(isReportableFailure(error), String(error)).toBe(false);
     }
@@ -945,6 +970,19 @@ describe("reporting", () => {
 
     const pipe = reporter({ file, sendSync: (request) => sent.push(request) });
     expect(pipe.reportCrash(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }), "uncaughtException")).toBe("not_reportable");
+    const diskFull = reporter({ file, sendSync: (request) => sent.push(request) });
+    expect(
+      diskFull.reportCrash(
+        Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }),
+        "uncaughtException",
+      ),
+    ).toBe("not_reportable");
+    expect(
+      diskFull.reportCrash(
+        Object.assign(new Error("EDQUOT: disk quota exceeded"), { code: "EDQUOT" }),
+        "unhandledRejection",
+      ),
+    ).toBe("not_reportable");
     const logged: string[] = [];
     const log = reporter({ file, env: { OPENCLOUD_TELEMETRY: "log" }, writeSync: (text) => logged.push(text) });
     expect(log.reportCrash("plain reason", "unhandledRejection")).toBe("logged");

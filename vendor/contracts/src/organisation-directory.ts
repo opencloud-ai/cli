@@ -7,14 +7,9 @@ export const capacityQuantitySchema = z
   .string()
   .regex(/^(0|[1-9][0-9]{0,39})$/);
 export const organisationRoleSchema = z.enum(["admin", "member"]);
-export const workspaceRoleSchema = organisationRoleSchema;
 export const appSharePermissionSchema = z.enum(["edit", "view"]);
 export const directoryNameSchema = z.string().trim().min(1).max(120);
-/**
- * OpenCloud 3.0 uses free/pro/enterprise; retain legacy core/scale values in
- * the CLI reader so older 2.x installations keep working during rollout.
- */
-export const workspacePlanSchema = z.enum(["free", "pro", "core", "scale", "enterprise"]);
+export const workspacePlanSchema = z.enum(["free", "pro", "enterprise"]);
 export type WorkspacePlan = z.infer<typeof workspacePlanSchema>;
 /** Maximum active Free workspaces an account may administer at once. */
 export const MAX_FREE_WORKSPACES_PER_USER = 3;
@@ -40,24 +35,11 @@ export const organisationSchema = z.object({
   policyVersion: capacityQuantitySchema,
   plan: workspacePlanSchema.default("free"),
 });
-export const workspaceSchema = z.object({
-  id: z.uuid(),
-  organisationId: z.uuid(),
-  name: directoryNameSchema,
-  status: z.enum(["active", "archived"]),
-  isDefault: z.boolean(),
-});
 export const organisationMembershipSchema = z.object({
   organisationId: z.uuid(),
   workspaceId: workspaceIdAliasSchema,
   userId: z.uuid(),
   role: organisationRoleSchema,
-});
-export const workspaceMembershipSchema = z.object({
-  organisationId: z.uuid(),
-  workspaceId: z.uuid(),
-  userId: z.uuid(),
-  role: workspaceRoleSchema,
 });
 /** The invitation email. `retrying`: an attempt failed and repeats shortly;
  * `unknown`: the provider may or may not have sent it. */
@@ -118,10 +100,6 @@ export const setActiveWorkspaceRequestSchema = z
     path: ["workspaceId"],
     message: "Send the workspace's workspaceId",
   });
-export const createWorkspaceRequestSchema = z
-  .object({ name: directoryNameSchema })
-  .strict();
-export const updateWorkspaceRequestSchema = createWorkspaceRequestSchema;
 export const createOrganisationInvitationRequestSchema = z
   .object({
     recipientEmail: z.email().transform((value) => value.toLowerCase()),
@@ -131,49 +109,17 @@ export const createOrganisationInvitationRequestSchema = z
 export const acceptOrganisationInvitationRequestSchema = z
   .object({ token: z.string().min(32).max(256) })
   .strict();
-export const setPrimaryWorkspaceRequestSchema = z
-  .object({
-    workspaceId: z.uuid(),
-    removePreviousMembership: z.boolean().default(false),
-  })
-  .strict();
 export const setOrganisationMemberRoleRequestSchema = z
   .object({ role: organisationRoleSchema })
-  .strict();
-export const setWorkspaceMemberRequestSchema = z
-  .object({ role: workspaceRoleSchema })
-  .strict();
-export const removeWorkspaceMemberRequestSchema = z
-  .object({ replacementWorkspaceId: z.uuid().optional() })
   .strict();
 export const appShareRecipientSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("user"), userId: z.uuid() }).strict(),
   z.object({ type: z.literal("workspace"), workspaceId: z.uuid() }).strict(),
 ]);
-export const appShareSchema = z.object({
-  id: z.uuid(),
-  appId: z.uuid(),
-  recipient: appShareRecipientSchema,
-  permission: appSharePermissionSchema,
-});
-export const appPlacementSchema = z.object({
-  appId: z.uuid(),
-  organisationId: z.uuid(),
-  workspaceId: z.uuid(),
-  creatorUserId: z.uuid(),
-  placementVersion: capacityQuantitySchema,
-});
-export const payerSnapshotSchema = z.object({
-  organisationId: z.uuid(),
-  workspaceId: z.uuid().nullable(),
-  placementVersion: capacityQuantitySchema.nullable(),
-});
 export type Organisation = z.infer<typeof organisationSchema>;
-export type OrganisationWorkspace = z.infer<typeof workspaceSchema>;
 export type OrganisationMembership = z.infer<
   typeof organisationMembershipSchema
 >;
-export type WorkspaceMembership = z.infer<typeof workspaceMembershipSchema>;
 export type OrganisationInvitation = z.infer<
   typeof organisationInvitationSchema
 >;
@@ -184,8 +130,6 @@ export type OrganisationContext = z.infer<typeof organisationContextSchema>;
 export type OrganisationRole = z.infer<typeof organisationRoleSchema>;
 export type AppSharePermission = z.infer<typeof appSharePermissionSchema>;
 export type AppShareRecipient = z.infer<typeof appShareRecipientSchema>;
-export type AppPlacement = z.infer<typeof appPlacementSchema>;
-export type PayerSnapshot = z.infer<typeof payerSnapshotSchema>;
 
 export const APP_MANAGEMENT_ACTIONS = [
   "app.read",
@@ -240,24 +184,12 @@ export const directoryCapabilitiesSchema = z.object({
    * MAX_FREE_WORKSPACES_PER_USER. */
   countsTowardFreeLimit: z.boolean().optional(),
 });
-export const workspaceCapabilitiesSchema = z.object({
-  manageMembers: z.boolean(),
-  manageWorkspace: z.boolean(),
-  createApp: z.boolean(),
-  setPrimary: z.boolean(),
-  archive: z.boolean(),
-});
 export const organisationMemberViewSchema = organisationMembershipSchema.extend(
   {
     email: z.email(),
     displayName: z.string().nullable(),
   },
 );
-export const workspaceMemberViewSchema = workspaceMembershipSchema.extend({
-  email: z.email(),
-  displayName: z.string().nullable(),
-  isPrimary: z.boolean(),
-});
 /**
  * Enterprise features this workspace has now: its current plan
  * includes them, or the installation sells no plans. A downgrade removes them
@@ -311,18 +243,3 @@ export const capacityMetricSchema = z.enum([
   /** Company organisations only: current members against the member ceiling. */
   "member_count",
 ]);
-export const capacityUsageVectorSchema = z
-  .object({
-    agent_tokens: capacityQuantitySchema,
-    agent_concurrency: capacityQuantitySchema,
-    ai_cost: capacityQuantitySchema,
-  })
-  .strict();
-export const capacityAdmissionReceiptSchema = z.object({
-  admissionId: z.uuid(),
-  state: z.enum(["reserved", "unknown", "settled", "released", "denied"]),
-  payer: payerSnapshotSchema,
-  period: z.string(),
-  maximum: capacityUsageVectorSchema,
-  denialCode: z.string().nullable(),
-});

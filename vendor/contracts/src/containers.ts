@@ -32,10 +32,25 @@ import {
   type ComputeWorkerProbe,
 } from "@opencloud/compute-protocol";
 import { customMetricNameSchema, customMetricMeasurementSchema, customMetricDimensionsSchema } from "./api-core.js";
-import { computeInstanceDiagnosticsSchema } from "./compute-observation.js";
+import {
+  computeInstanceDiagnosticsSchema,
+  type ComputeInstanceDiagnostics,
+} from "./compute-observation.js";
 
-export { computeEnvironmentBindingSchema, computeKindSchema, computeNameSchema, computeInstanceStateSchema, volumeMaxInodes };
-export type { ComputePrivatePort, ComputeStopSignal, ComputeWorkerProbe };
+export {
+  computeEnvironmentBindingSchema,
+  computeInstanceDiagnosticsSchema,
+  computeKindSchema,
+  computeNameSchema,
+  computeInstanceStateSchema,
+  volumeMaxInodes,
+};
+export type {
+  ComputeInstanceDiagnostics,
+  ComputePrivatePort,
+  ComputeStopSignal,
+  ComputeWorkerProbe,
+};
 export const containerNameSchema = computeNameSchema;
 export const containerKindSchema = computeKindSchema;
 export const containerStopSignalSchema = computeStopSignalSchema;

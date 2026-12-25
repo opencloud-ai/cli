@@ -12,12 +12,12 @@ offline source bundle, but cannot connect to or deploy through OpenCloud.
 
 ## Install a pinned release
 
-OpenCloud application skills pin an exact CLI release. To install `v3.33.0` in
+OpenCloud application skills pin an exact CLI release. To install `v3.33.1` in
 an isolated task directory:
 
 ```bash
-OPENCLOUD_CLI_VERSION="v3.33.0"
-OPENCLOUD_CLI_PACKAGE="opencloud-cli-3.33.0.tgz"
+OPENCLOUD_CLI_VERSION="v3.33.1"
+OPENCLOUD_CLI_PACKAGE="opencloud-cli-3.33.1.tgz"
 OPENCLOUD_CLI_DIR="$(mktemp -d)"
 
 curl -fsSLo "$OPENCLOUD_CLI_DIR/$OPENCLOUD_CLI_PACKAGE" \

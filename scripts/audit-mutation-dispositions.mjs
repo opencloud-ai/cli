@@ -1,17 +1,34 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import ts from "typescript";
 import { build } from "esbuild";
+import { PUBLIC_AGENT_PROTOCOL_BARREL_SOURCE } from "./public-boundary.mjs";
+
+const execFileAsync = promisify(execFile);
+const HELP_CONCURRENCY = 8;
 
 const root = path.resolve(import.meta.dirname, "..");
+const repoRoot = path.resolve(root, "..", "..");
+const isMirrorLayout = existsSync(path.join(root, "vendor", "contracts", "src"));
+const packagesBase = isMirrorLayout
+  ? path.join(root, "vendor")
+  : path.join(repoRoot, "packages");
+const contractsControlPlanePath = path.join(
+  packagesBase,
+  "contracts",
+  "src",
+  "control-plane.ts",
+);
 const binary = path.join(root, "dist", "index.cjs");
 const [sourceText, accountAuthText, workspaceAuthText, contractText, dispositionText] = await Promise.all([
   readFile(path.join(root, "src", "index.ts"), "utf8"),
   readFile(path.join(root, "src", "account-auth.ts"), "utf8"),
   readFile(path.join(root, "src", "workspace-auth.ts"), "utf8"),
-  readFile(path.join(root, "vendor", "contracts", "src", "control-plane.ts"), "utf8"),
+  readFile(contractsControlPlanePath, "utf8"),
   readFile(path.join(root, "src", "mutation-dispositions.ts"), "utf8"),
 ]);
 const source = ts.createSourceFile(
@@ -22,7 +39,7 @@ const source = ts.createSourceFile(
   ts.ScriptKind.TS,
 );
 const contract = ts.createSourceFile(
-  "vendor/contracts/src/control-plane.ts",
+  path.relative(root, contractsControlPlanePath),
   contractText,
   ts.ScriptTarget.Latest,
   true,
@@ -369,14 +386,40 @@ assert.deepEqual(
   "Exact-app registry and executable Commander action wiring differ",
 );
 
-function commandHelp(parts) {
-  const result = spawnSync(binary, [...parts, "--help"], {
-    cwd: root,
-    encoding: "utf8",
-    maxBuffer: 2 * 1024 * 1024,
+let activeHelpCalls = 0;
+const helpWaiters = [];
+async function withHelpSlot(fn) {
+  while (activeHelpCalls >= HELP_CONCURRENCY) {
+    await new Promise((resolve) => helpWaiters.push(resolve));
+  }
+  activeHelpCalls += 1;
+  try {
+    return await fn();
+  } finally {
+    activeHelpCalls -= 1;
+    const next = helpWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function commandHelp(parts) {
+  return withHelpSlot(async () => {
+    try {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [binary, ...parts, "--help"],
+        {
+          cwd: root,
+          encoding: "utf8",
+          maxBuffer: 2 * 1024 * 1024,
+        },
+      );
+      return stdout;
+    } catch (error) {
+      const stderr = error && typeof error === "object" && "stderr" in error ? error.stderr : "";
+      assert.fail(`Help failed for opencloud ${parts.join(" ")}: ${stderr || error}`);
+    }
   });
-  assert.equal(result.status, 0, result.stderr);
-  return result.stdout;
 }
 
 function children(help) {
@@ -397,15 +440,15 @@ function children(help) {
 }
 
 const leaves = new Set();
-const walkCommands = (parts) => {
-  const names = children(commandHelp(parts));
+const walkCommands = async (parts) => {
+  const names = children(await commandHelp(parts));
   if (parts.length && names.length === 0) {
     leaves.add(["opencloud", ...parts].join(" "));
     return;
   }
-  for (const name of names) walkCommands([...parts, name]);
+  await Promise.all(names.map((name) => walkCommands([...parts, name])));
 };
-walkCommands([]);
+await walkCommands([]);
 for (const command of registry.keys()) {
   assert.ok(leaves.has(command), `Registry key has no Commander leaf: ${command}`);
 }
@@ -424,12 +467,34 @@ for (const [id, record] of nonJournal) {
 
 // Evaluate the public registry so operations produced by factories or object
 // spreads receive exactly the same audit as inline descriptors.
+const publicAgentProtocolDir = path.join(packagesBase, "agent-protocol", "src");
 const catalogBundle = await build({
-  stdin: { contents: 'export { controlPlaneOperations } from "./vendor/contracts/src/control-plane.ts";', resolveDir: root },
+  stdin: {
+    contents: `export { controlPlaneOperations } from ${JSON.stringify(contractsControlPlanePath)};`,
+    resolveDir: packagesBase,
+  },
   bundle: true, write: false, platform: "node", format: "esm", target: "node22",
+  plugins: [
+    {
+      name: "opencloud-public-agent-protocol",
+      setup(buildApi) {
+        buildApi.onResolve({ filter: /^@opencloud\/agent-protocol$/ }, () => ({
+          path: "barrel.ts",
+          namespace: "opencloud-public-agent-protocol",
+        }));
+        buildApi.onLoad(
+          { filter: /.*/, namespace: "opencloud-public-agent-protocol" },
+          () => ({
+            contents: PUBLIC_AGENT_PROTOCOL_BARREL_SOURCE,
+            resolveDir: publicAgentProtocolDir,
+            loader: "ts",
+          }),
+        );
+      },
+    },
+  ],
   alias: {
-    "@opencloud/compute-protocol": path.join(root, "vendor/compute-protocol/src/index.ts"),
-    "@opencloud/agent-protocol": path.join(root, "src/agent-protocol-snapshot.ts"),
+    "@opencloud/compute-protocol": path.join(packagesBase, "compute-protocol", "src", "index.ts"),
   },
 });
 const { controlPlaneOperations } = await import(`data:text/javascript;base64,${Buffer.from(catalogBundle.outputFiles[0].text).toString("base64")}`);

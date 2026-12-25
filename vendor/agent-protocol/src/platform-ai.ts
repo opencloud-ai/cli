@@ -1,5 +1,12 @@
 import { z } from "zod";
 import { appIdSchema, isoTimestampSchema, userIdSchema } from "./identifiers.js";
+import {
+  aiModelProviderSchema,
+  aiQualifiedModelIdSchema,
+  qualifyAiModel,
+  type AiModelProvider,
+} from "./model-choices.js";
+import { agentReasoningVariantSchema } from "./reasoning.js";
 
 /**
  * Money crosses service boundaries as canonical decimal strings. Internally it
@@ -9,14 +16,143 @@ export const aiNanodollarsSchema = z
   .string()
   .regex(/^(0|[1-9][0-9]{0,29})$/, "must be canonical non-negative nanodollars");
 
-export const platformAiProviderSchema = z.enum(["openai", "anthropic"]);
+export const platformAiProviderSchema = z.enum(["openai", "anthropic", "openrouter", "google"]);
 export const platformAiSurfaceSchema = z.enum(["agent", "function"]);
 export const platformAiCredentialKindSchema = z.enum([
   "openai_project_service_account",
   "openai_chatgpt_oauth",
   "anthropic_workspace_api_key",
   "anthropic_claude_oauth",
+  "openrouter_api_key",
+  "google_gemini_api_key",
 ]);
+export const platformAiAllowanceHarnessSchema = z.enum([
+  "opencloud-opencode2-harness-v1",
+  "opencloud-codex-ai-sdk-harness-v3",
+  "opencloud-claude-code-harness-v1",
+]);
+export type PlatformAiAllowanceHarness = z.infer<typeof platformAiAllowanceHarnessSchema>;
+
+export const MAX_ALLOWANCE_POLICY_PROVIDERS = 10;
+export const MAX_ALLOWANCE_POLICY_HARNESSES = 10;
+export const MAX_ALLOWANCE_POLICY_MODELS = 200;
+export const MAX_ALLOWANCE_POLICY_REASONING_EFFORTS = 20;
+
+/**
+ * Plans with their own AI settings (Workspace Assistant, and the models
+ * included AI credit may use): Free, and Pro, which every paid plan uses.
+ */
+export const aiPolicyPlanSchema = z.enum(["free", "pro"]);
+export type AiPolicyPlan = z.infer<typeof aiPolicyPlanSchema>;
+
+/** The AI settings a workspace plan uses: Free its own; any other plan Pro's. */
+export function aiPolicyPlanFor(workspacePlan: string | null | undefined): AiPolicyPlan {
+  return workspacePlan === "free" ? "free" : "pro";
+}
+
+/**
+ * Controls which providers, Agent harnesses, models, and reasoning levels
+ * free/included AI credit may use. `null` on a field means unrestricted;
+ * `null` on a promotion's `accessPolicy` means inherit the installation default.
+ * Non-null arrays must contain at least one element and match PostgreSQL bounds.
+ */
+export const platformAiAllowanceAccessPolicySchema = z
+  .object({
+    allowedProviders: z
+      .array(aiModelProviderSchema)
+      .min(1)
+      .max(MAX_ALLOWANCE_POLICY_PROVIDERS)
+      .nullable()
+      .default(null),
+    allowedHarnesses: z
+      .array(platformAiAllowanceHarnessSchema)
+      .min(1)
+      .max(MAX_ALLOWANCE_POLICY_HARNESSES)
+      .nullable()
+      .default(null),
+    allowedModels: z
+      .array(aiQualifiedModelIdSchema)
+      .min(1)
+      .max(MAX_ALLOWANCE_POLICY_MODELS)
+      .nullable()
+      .default(null),
+    allowedReasoningEfforts: z
+      .array(agentReasoningVariantSchema)
+      .min(1)
+      .max(MAX_ALLOWANCE_POLICY_REASONING_EFFORTS)
+      .nullable()
+      .default(null),
+  })
+  .strict();
+export type PlatformAiAllowanceAccessPolicy = z.infer<
+  typeof platformAiAllowanceAccessPolicySchema
+>;
+
+/** Sentinel source key representing ordinary free/included credit (trial, starter, plan_included). */
+export const DEFAULT_INCLUDED_CREDIT_SOURCE_KEY = "__default__";
+
+/** Sentinel source key representing paid prepaid Workspace AI top-ups (always unrestricted by free-credit policies). */
+export const PAID_TOPUP_CREDIT_SOURCE_KEY = "__topup__";
+
+export const platformAiIncludedGrantPolicySchema = z
+  .object({
+    sourceKey: z.string().min(1).max(200),
+    policy: platformAiAllowanceAccessPolicySchema,
+  })
+  .strict();
+export type PlatformAiIncludedGrantPolicy = z.infer<
+  typeof platformAiIncludedGrantPolicySchema
+>;
+
+/**
+ * Evaluates a complete request against ONE spendable included-credit grant's
+ * policy. Every provided dimension must be permitted by this single grant
+ * (preventing cross-grant Cartesian authorization).
+ */
+export function includedGrantPermits(
+  policy: PlatformAiAllowanceAccessPolicy,
+  request: {
+    provider: AiModelProvider;
+    model?: string | null;
+    harnessFamily?: PlatformAiAllowanceHarness | null;
+    reasoningEffort?: string | null;
+  },
+): boolean {
+  if (
+    policy.allowedProviders !== null &&
+    !policy.allowedProviders.includes(request.provider)
+  ) {
+    return false;
+  }
+  if (request.model !== undefined && request.model !== null && policy.allowedModels !== null) {
+    const qualified = request.model.includes("/")
+      ? request.model
+      : qualifyAiModel({ provider: request.provider, model: request.model });
+    if (!policy.allowedModels.includes(qualified)) {
+      return false;
+    }
+  }
+  if (request.harnessFamily !== undefined && policy.allowedHarnesses !== null) {
+    if (
+      request.harnessFamily === null ||
+      !policy.allowedHarnesses.includes(request.harnessFamily)
+    ) {
+      return false;
+    }
+  }
+  if (
+    request.reasoningEffort !== undefined &&
+    policy.allowedReasoningEfforts !== null
+  ) {
+    if (
+      request.reasoningEffort === null ||
+      !policy.allowedReasoningEfforts.includes(request.reasoningEffort)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 export const platformAiCredentialAuthMethodSchema = z.enum([
   "api_key",
   "device_oauth",
@@ -79,12 +215,30 @@ export const platformAiTokenUsageSchema = z
   })
   .strict();
 
+export const platformAiTieredUsageSchema = z
+  .object({
+    standard: platformAiTokenUsageSchema,
+    longContext: platformAiTokenUsageSchema,
+  })
+  .strict();
+
+export const platformAiLongContextTierSchema = z
+  .object({
+    promptTokenThreshold: z.number().int().positive(),
+    inputPerMillion: aiNanodollarsSchema,
+    cachedInputPerMillion: aiNanodollarsSchema,
+    cacheWritePerMillion: aiNanodollarsSchema,
+    outputPerMillion: aiNanodollarsSchema,
+  })
+  .strict();
+
 export const platformAiPriceRatesSchema = z
   .object({
     inputPerMillion: aiNanodollarsSchema,
     cachedInputPerMillion: aiNanodollarsSchema,
     cacheWritePerMillion: aiNanodollarsSchema,
     outputPerMillion: aiNanodollarsSchema,
+    longContextTier: platformAiLongContextTierSchema.optional(),
   })
   .strict();
 
@@ -121,7 +275,7 @@ export const platformAiModelPricingCatalogSchema = z
 export const platformAiModelPricingCatalog =
   platformAiModelPricingCatalogSchema.parse({
     schemaVersion: 1,
-    downloadedAt: "2026-11-03T00:00:00.000Z",
+    downloadedAt: "2026-12-22T00:00:00.000Z",
     entries: [
       {
         provider: "openai",
@@ -177,6 +331,62 @@ export const platformAiModelPricingCatalog =
         },
         sourceName: "OpenAI model pricing",
         sourceUrl: "https://developers.openai.com/api/docs/models/gpt-5.6-luna",
+        cacheWriteBasis: "Provider-published 1.25x cache-write multiplier.",
+      },
+      {
+        provider: "openai",
+        model: "gpt-6.3-astra",
+        displayName: "GPT-6.3 Astra",
+        rates: {
+          inputPerMillion: "8000000000",
+          cachedInputPerMillion: "400000000",
+          cacheWritePerMillion: "10000000000",
+          outputPerMillion: "40000000000",
+        },
+        sourceName: "OpenAI model pricing",
+        sourceUrl: "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+        cacheWriteBasis: "Provider-published 1.25x cache-write multiplier.",
+      },
+      {
+        provider: "openai",
+        model: "gpt-6.2-sol",
+        displayName: "GPT-6.2 Sol",
+        rates: {
+          inputPerMillion: "2000000000",
+          cachedInputPerMillion: "100000000",
+          cacheWritePerMillion: "2500000000",
+          outputPerMillion: "10000000000",
+        },
+        sourceName: "OpenAI model pricing",
+        sourceUrl: "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+        cacheWriteBasis: "Provider-published 1.25x cache-write multiplier.",
+      },
+      {
+        provider: "openai",
+        model: "gpt-6.1-terra",
+        displayName: "GPT-6.1 Terra",
+        rates: {
+          inputPerMillion: "1000000000",
+          cachedInputPerMillion: "50000000",
+          cacheWritePerMillion: "1250000000",
+          outputPerMillion: "5000000000",
+        },
+        sourceName: "OpenAI model pricing",
+        sourceUrl: "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+        cacheWriteBasis: "Provider-published 1.25x cache-write multiplier.",
+      },
+      {
+        provider: "openai",
+        model: "gpt-6-luna",
+        displayName: "GPT-6 Luna",
+        rates: {
+          inputPerMillion: "100000000",
+          cachedInputPerMillion: "10000000",
+          cacheWritePerMillion: "125000000",
+          outputPerMillion: "500000000",
+        },
+        sourceName: "OpenAI model pricing",
+        sourceUrl: "https://developers.openai.com/api/docs/models/gpt-6-luna",
         cacheWriteBasis: "Provider-published 1.25x cache-write multiplier.",
       },
       {
@@ -237,6 +447,20 @@ export const platformAiModelPricingCatalog =
       },
       {
         provider: "anthropic",
+        model: "claude-fable-5-2",
+        displayName: "Claude Fable 5.2",
+        rates: {
+          inputPerMillion: "8000000000",
+          cachedInputPerMillion: "200000000",
+          cacheWritePerMillion: "10000000000",
+          outputPerMillion: "40000000000",
+        },
+        sourceName: "Anthropic model pricing",
+        sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
+        cacheWriteBasis: "Five-minute cache-write price; one-hour writes have a separate higher rate.",
+      },
+      {
+        provider: "anthropic",
         model: "claude-opus-5-5",
         displayName: "Claude Opus 5.5",
         rates: {
@@ -265,6 +489,34 @@ export const platformAiModelPricingCatalog =
       },
       {
         provider: "anthropic",
+        model: "claude-opus-5-6",
+        displayName: "Claude Opus 5.6",
+        rates: {
+          inputPerMillion: "4000000000",
+          cachedInputPerMillion: "200000000",
+          cacheWritePerMillion: "5000000000",
+          outputPerMillion: "20000000000",
+        },
+        sourceName: "Anthropic model pricing",
+        sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
+        cacheWriteBasis: "Five-minute cache-write price; one-hour writes have a separate higher rate.",
+      },
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-5-6",
+        displayName: "Claude Sonnet 5.6",
+        rates: {
+          inputPerMillion: "2000000000",
+          cachedInputPerMillion: "100000000",
+          cacheWritePerMillion: "2500000000",
+          outputPerMillion: "10000000000",
+        },
+        sourceName: "Anthropic model pricing",
+        sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
+        cacheWriteBasis: "Five-minute cache-write price; one-hour writes have a separate higher rate.",
+      },
+      {
+        provider: "anthropic",
         model: "claude-haiku-4-5",
         displayName: "Claude Haiku 4.5",
         rates: {
@@ -277,6 +529,167 @@ export const platformAiModelPricingCatalog =
         sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
         cacheWriteBasis: "Five-minute cache-write price; one-hour writes have a separate higher rate.",
       },
+      {
+        provider: "anthropic",
+        model: "claude-haiku-5-5",
+        displayName: "Claude Haiku 5.5",
+        rates: {
+          inputPerMillion: "100000000",
+          cachedInputPerMillion: "10000000",
+          cacheWritePerMillion: "125000000",
+          outputPerMillion: "500000000",
+        },
+        sourceName: "Anthropic model pricing",
+        sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
+        cacheWriteBasis: "Five-minute cache-write price; one-hour writes have a separate higher rate.",
+      },
+      {
+        provider: "google",
+        model: "gemini-2.5-pro",
+        displayName: "Gemini 2.5 Pro",
+        rates: {
+          inputPerMillion: "1250000000",
+          cachedInputPerMillion: "125000000",
+          cacheWritePerMillion: "1250000000",
+          outputPerMillion: "10000000000",
+          longContextTier: {
+            promptTokenThreshold: 200_000,
+            inputPerMillion: "2500000000",
+            cachedInputPerMillion: "250000000",
+            cacheWritePerMillion: "2500000000",
+            outputPerMillion: "15000000000",
+          },
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard <=200k prompt tier ($1.25/$0.125/$10.00) and >200k long-context tier ($2.50/$0.25/$15.00).",
+      },
+      {
+        provider: "google",
+        model: "gemini-2.5-flash",
+        displayName: "Gemini 2.5 Flash",
+        rates: {
+          inputPerMillion: "300000000",
+          cachedInputPerMillion: "30000000",
+          cacheWritePerMillion: "300000000",
+          outputPerMillion: "2500000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard Gemini API context-caching token rate (10% of input for text/image/video).",
+      },
+      {
+        provider: "google",
+        model: "gemini-2.5-flash-lite",
+        displayName: "Gemini 2.5 Flash-Lite",
+        rates: {
+          inputPerMillion: "100000000",
+          cachedInputPerMillion: "10000000",
+          cacheWritePerMillion: "100000000",
+          outputPerMillion: "400000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard Gemini API implicit context-caching token rate (10% of input).",
+      },
+      {
+        provider: "google",
+        model: "gemini-3-flash-preview",
+        displayName: "Gemini 3 Flash Preview",
+        rates: {
+          inputPerMillion: "500000000",
+          cachedInputPerMillion: "50000000",
+          cacheWritePerMillion: "500000000",
+          outputPerMillion: "3000000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/models/gemini-3-flash-preview",
+        cacheWriteBasis: "Standard Gemini API context-caching token rate (10% of input for text/image/video).",
+      },
+      {
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        displayName: "Gemini 3.5 Flash Lite",
+        rates: {
+          inputPerMillion: "300000000",
+          cachedInputPerMillion: "30000000",
+          cacheWritePerMillion: "300000000",
+          outputPerMillion: "2500000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard Gemini API implicit context-caching token rate (10% of input).",
+      },
+      {
+        provider: "google",
+        model: "gemini-3.8-flash",
+        displayName: "Gemini 3.8 Flash",
+        rates: {
+          inputPerMillion: "1500000000",
+          cachedInputPerMillion: "150000000",
+          cacheWritePerMillion: "1500000000",
+          outputPerMillion: "7500000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard Gemini API context-caching token rate (10% of input for text/image/video).",
+      },
+      {
+        provider: "google",
+        model: "gemini-4-carbon",
+        displayName: "Gemini 4 Carbon",
+        rates: {
+          inputPerMillion: "4000000000",
+          cachedInputPerMillion: "200000000",
+          cacheWritePerMillion: "4000000000",
+          outputPerMillion: "20000000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard Gemini API context-caching token rate (5% of input for text/image/video).",
+      },
+      {
+        provider: "google",
+        model: "gemini-4-neon",
+        displayName: "Gemini 4 Neon",
+        rates: {
+          inputPerMillion: "3000000000",
+          cachedInputPerMillion: "150000000",
+          cacheWritePerMillion: "3000000000",
+          outputPerMillion: "15000000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard Gemini API context-caching token rate (5% of input for text/image/video).",
+      },
+      {
+        provider: "google",
+        model: "gemini-4-hydrogen",
+        displayName: "Gemini 4 Hydrogen",
+        rates: {
+          inputPerMillion: "1500000000",
+          cachedInputPerMillion: "75000000",
+          cacheWritePerMillion: "1500000000",
+          outputPerMillion: "7500000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard Gemini API context-caching token rate (5% of input for text/image/video).",
+      },
+      {
+        provider: "google",
+        model: "gemini-helium",
+        displayName: "Gemini Helium",
+        rates: {
+          inputPerMillion: "1500000000",
+          cachedInputPerMillion: "75000000",
+          cacheWritePerMillion: "1500000000",
+          outputPerMillion: "7500000000",
+        },
+        sourceName: "Google Gemini API pricing",
+        sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+        cacheWriteBasis: "Standard Gemini API context-caching token rate (5% of input for text/image/video).",
+      },
     ],
   });
 
@@ -284,6 +697,58 @@ const positiveNanodollarsSchema = aiNanodollarsSchema.refine(
   (value) => BigInt(value) > 0n,
   "must be greater than zero",
 );
+
+/**
+ * The models a connected account serves. `null` means every model turned on
+ * for its provider in the installation's model catalogue, including models
+ * turned on later; a list means exactly those models. `model` (the
+ * health-check model, which custom prices apply to) must be one of them.
+ */
+export const platformAiCredentialModelsSchema = z
+  .array(exactModelSchema)
+  .min(1)
+  .max(100)
+  .nullable()
+  .default(null);
+
+function checkCredentialModels(
+  value: { model: string; models: readonly string[] | null },
+  context: z.RefinementCtx,
+): void {
+  if (value.models === null) return;
+  if (new Set(value.models).size !== value.models.length) {
+    context.addIssue({ code: "custom", path: ["models"], message: "models must not repeat" });
+  }
+  if (!value.models.includes(value.model)) {
+    context.addIssue({
+      code: "custom",
+      path: ["models"],
+      message: "models must include the health-check model",
+    });
+  }
+}
+
+/** Changes which models a connected account serves (see `models` above). */
+export const platformAiCapacityCredentialModelsUpdateSchema = z
+  .object({
+    models: z.array(exactModelSchema).min(1).max(100).nullable(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    if (value.models !== null && new Set(value.models).size !== value.models.length) {
+      context.addIssue({ code: "custom", path: ["models"], message: "models must not repeat" });
+    }
+  });
+
+/** A priced model an account can serve, from the installation's model catalogue. */
+export const platformAiConnectableModelSchema = z
+  .object({
+    provider: platformAiProviderSchema,
+    model: exactModelSchema,
+    displayName: safeLabelSchema,
+    rates: platformAiPriceRatesSchema,
+  })
+  .strict();
 
 /**
  * The administrator-facing AI Capacity contract. It deliberately combines the
@@ -297,6 +762,7 @@ export const platformAiCapacityCredentialCreateSchema = z
     label: safeLabelSchema,
     secret: z.string().min(8).max(100_000),
     model: exactModelSchema,
+    models: platformAiCredentialModelsSchema,
     rates: platformAiPriceRatesSchema,
     ratesSource: platformAiRatesSourceSchema.default("custom"),
     monthlyLimitNanodollars: positiveNanodollarsSchema.nullable().default(null),
@@ -304,6 +770,7 @@ export const platformAiCapacityCredentialCreateSchema = z
   })
   .strict()
   .superRefine((value, context) => {
+    checkCredentialModels(value, context);
     if (
       value.monthlyLimitNanodollars === null &&
       BigInt(value.switchBelowNanodollars) > 0n
@@ -330,13 +797,9 @@ export const platformAiCapacityCredentialCreateSchema = z
         (entry) =>
           entry.provider === value.provider && entry.model === value.model,
       );
-      if (!catalogEntry) {
-        context.addIssue({
-          code: "custom",
-          path: ["model"],
-          message: "model is not present in the downloaded pricing catalog",
-        });
-      } else {
+      // Models outside the compiled list are checked against the
+      // installation's model catalogue by the Agent service.
+      if (catalogEntry) {
         for (const key of [
           "inputPerMillion",
           "cachedInputPerMillion",
@@ -351,6 +814,17 @@ export const platformAiCapacityCredentialCreateSchema = z
             });
           }
         }
+        if (
+          value.rates.longContextTier !== undefined &&
+          JSON.stringify(value.rates.longContextTier) !==
+            JSON.stringify(catalogEntry.rates.longContextTier)
+        ) {
+          context.addIssue({
+            code: "custom",
+            path: ["rates", "longContextTier"],
+            message: "catalog pricing must match the downloaded long-context tier",
+          });
+        }
       }
     }
   });
@@ -359,6 +833,7 @@ const platformAiCapacityCredentialConfigurationShape = {
   provider: platformAiProviderSchema,
   label: safeLabelSchema,
   model: exactModelSchema,
+  models: platformAiCredentialModelsSchema,
   rates: platformAiPriceRatesSchema,
   ratesSource: platformAiRatesSourceSchema.default("custom"),
   monthlyLimitNanodollars: positiveNanodollarsSchema.nullable().default(null),
@@ -378,9 +853,12 @@ export const platformAiCapacityCredentialAuthorizationCreateSchema = z
   })
   .strict()
   .superRefine((value, context) => {
+    checkCredentialModels(value, context);
     if (
       (value.provider === "openai" && value.authMethod !== "device_oauth") ||
-      (value.provider === "anthropic" && value.authMethod !== "manual_oauth")
+      (value.provider === "anthropic" && value.authMethod !== "manual_oauth") ||
+      value.provider === "openrouter" ||
+      value.provider === "google"
     ) {
       context.addIssue({
         code: "custom",
@@ -388,7 +866,9 @@ export const platformAiCapacityCredentialAuthorizationCreateSchema = z
         message:
           value.provider === "openai"
             ? "OpenAI account credentials use Codex device login"
-            : "Anthropic account credentials use Claude pasted-code login",
+            : value.provider === "anthropic"
+              ? "Anthropic account credentials use Claude pasted-code login"
+              : "This provider uses API-key credentials only",
       });
     }
     if (value.monthlyLimitNanodollars === null && BigInt(value.switchBelowNanodollars) > 0n) {
@@ -412,13 +892,9 @@ export const platformAiCapacityCredentialAuthorizationCreateSchema = z
       const catalogEntry = platformAiModelPricingCatalog.entries.find(
         (entry) => entry.provider === value.provider && entry.model === value.model,
       );
-      if (!catalogEntry) {
-        context.addIssue({
-          code: "custom",
-          path: ["model"],
-          message: "model is not present in the downloaded pricing catalog",
-        });
-      } else {
+      // Models outside the compiled list are checked against the
+      // installation's model catalogue by the Agent service.
+      if (catalogEntry) {
         for (const key of [
           "inputPerMillion",
           "cachedInputPerMillion",
@@ -432,6 +908,17 @@ export const platformAiCapacityCredentialAuthorizationCreateSchema = z
               message: "catalog pricing must match the downloaded model rate",
             });
           }
+        }
+        if (
+          value.rates.longContextTier !== undefined &&
+          JSON.stringify(value.rates.longContextTier) !==
+            JSON.stringify(catalogEntry.rates.longContextTier)
+        ) {
+          context.addIssue({
+            code: "custom",
+            path: ["rates", "longContextTier"],
+            message: "catalog pricing must match the downloaded long-context tier",
+          });
         }
       }
     }
@@ -509,6 +996,84 @@ export const platformAiCapacityCredentialOrderSchema = z
     { path: ["credentialIds"], message: "credential order contains duplicates" },
   );
 
+/**
+ * Ordered routing lists decide which provider account answers with which
+ * model: one per use and plan. 'assistant' is the Workspace Assistant;
+ * 'apps' covers app Agent chats, automatic tasks and AI calls from app code.
+ */
+export const platformAiRouteListKindSchema = z.enum(["assistant", "apps"]);
+export type PlatformAiRouteListKind = z.infer<typeof platformAiRouteListKindSchema>;
+
+/** Pool name of the Workspace Assistant's Pro list (Free adds `-free`). */
+export const PLATFORM_AI_ASSISTANT_POOL = "assistant-default";
+/** Hidden pool that keeps every account health-checked; never reserved from. */
+export const PLATFORM_AI_HEALTH_POOL = "accounts-health";
+
+/** The capacity pool built from a plan's list: Pro keeps the base name. */
+export function platformAiPlanPoolName(basePoolName: string, plan: AiPolicyPlan): string {
+  return plan === "free" ? `${basePoolName}-free` : basePoolName;
+}
+
+export const MAX_ROUTE_LIST_ROWS = 200;
+
+export const platformAiRouteRowSchema = z
+  .object({
+    credentialId: z.uuid(),
+    model: exactModelSchema,
+    /** Sign-ins: move on at this many percent left or less. */
+    switchBelowPercent: z.number().int().min(0).max(99).nullable().default(null),
+    /** API keys: move on at this much left (of tracked monthly capacity) or less. */
+    switchBelowNanodollars: aiNanodollarsSchema.nullable().default(null),
+  })
+  .strict();
+export type PlatformAiRouteRow = z.infer<typeof platformAiRouteRowSchema>;
+
+export const platformAiRouteListUpdateSchema = z
+  .object({
+    kind: platformAiRouteListKindSchema,
+    plan: aiPolicyPlanSchema,
+    /** The version the administrator edited; a newer save refuses this one. */
+    expectedVersion: z.number().int().min(0),
+    rows: z.array(platformAiRouteRowSchema).max(MAX_ROUTE_LIST_ROWS),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    const seen = new Set<string>();
+    value.rows.forEach((row, index) => {
+      const key = `${row.credentialId.toLowerCase()}:${row.model}`;
+      if (seen.has(key)) {
+        context.addIssue({ code: "custom", path: ["rows", index], message: "an account and model may appear only once" });
+      }
+      seen.add(key);
+    });
+  });
+export type PlatformAiRouteListUpdate = z.infer<typeof platformAiRouteListUpdateSchema>;
+
+/** A routing list as the admin pages show it, with each row's current state. */
+export const platformAiRouteListViewSchema = z
+  .object({
+    kind: platformAiRouteListKindSchema,
+    plan: aiPolicyPlanSchema,
+    /** 0 until the list has been saved or seeded. */
+    version: z.number().int().min(0),
+    updatedAt: isoTimestampSchema.nullable(),
+    rows: z.array(
+      z
+        .object({
+          credentialId: z.uuid(),
+          model: exactModelSchema,
+          switchBelowPercent: z.number().int().min(0).max(99).nullable(),
+          switchBelowNanodollars: aiNanodollarsSchema.nullable(),
+          /** The row's capacity state; "unavailable" when its account can't serve it now. */
+          state: z.string().min(1).max(40),
+          stateReason: z.string().max(500).nullable(),
+        })
+        .strict(),
+    ).max(MAX_ROUTE_LIST_ROWS),
+  })
+  .strict();
+export type PlatformAiRouteListView = z.infer<typeof platformAiRouteListViewSchema>;
+
 export const platformAiMonthlyBudgetSchema = z
   .object({ weeklyBudgetNanodollars: positiveNanodollarsSchema.nullable() })
   .strict();
@@ -546,6 +1111,8 @@ export const platformAiPromotionCreateSchema = z
     cadence: platformAiPromotionCadenceSchema,
     claimExpiresAt: isoTimestampSchema,
     grantEndsAt: isoTimestampSchema,
+    /** Optional override of the installation default free-allowance policy. Null inherits the default. */
+    accessPolicy: platformAiAllowanceAccessPolicySchema.nullable().optional(),
   })
   .strict()
   .refine(
@@ -589,6 +1156,12 @@ export const platformAiPromotionClaimSchema = z
     token: platformAiPromotionTokenSchema,
     userId: userIdSchema,
     email: platformAiPromotionEmailSchema,
+    /**
+     * The workspace the claimant chose to receive the credit (D6). The control
+     * plane checks the claimant belongs to it; the credit ledger checks again
+     * when it places the grant.
+     */
+    organisationId: z.uuid().optional(),
   })
   .strict();
 
@@ -650,7 +1223,9 @@ export const platformAiCredentialCreateSchema = platformAiCredentialMetadataSche
   .superRefine((value, context) => {
     if (
       (value.provider === "openai" && value.kind !== "openai_project_service_account") ||
-      (value.provider === "anthropic" && value.kind !== "anthropic_workspace_api_key")
+      (value.provider === "anthropic" && value.kind !== "anthropic_workspace_api_key") ||
+      (value.provider === "openrouter" && value.kind !== "openrouter_api_key") ||
+      (value.provider === "google" && value.kind !== "google_gemini_api_key")
     ) {
       context.addIssue({
         code: "custom",
@@ -769,10 +1344,17 @@ export const platformAiAdmissionRequestSchema = z
     payerUserId: userIdSchema,
     appId: appIdSchema,
     surface: platformAiSurfaceSchema,
-    model: exactModelSchema,
+    /** Expected provider for the authorized model; prevents cross-provider collisions on custom native model IDs. */
+    provider: platformAiProviderSchema.optional(),
+    /**
+     * The exact model. Omitted, the pool's first row that can run answers
+     * with its own model (the Workspace Assistant's ordered list).
+     */
+    model: exactModelSchema.optional(),
     maximumUsage: platformAiTokenUsageSchema,
     fixedComponents: z.array(z.string().trim().min(1).max(100)).max(50).default([]),
     credentialAccessMode: z.enum(["embedded", "brokered"]).optional(),
+    requireApiKey: z.boolean().optional(),
     runId: z.uuid().nullable().default(null),
     callId: z.uuid().nullable().default(null),
     expiresAt: isoTimestampSchema,
@@ -814,6 +1396,18 @@ export const platformAiSettlementSchema = z
     reservationId: z.uuid(),
     outcome: z.enum(["completed", "failed", "cancelled", "timed_out", "unknown"]),
     usage: platformAiTokenUsageSchema,
+    /**
+     * Optional per-provider-request token breakdown so tiered pricing
+     * thresholds (e.g. >200k prompt tokens) apply per provider request
+     * instead of across a summed multi-request run.
+     */
+    requestUsages: z.array(platformAiTokenUsageSchema).max(10_000).optional(),
+    /**
+     * Bounded O(1) per-tier usage split (`standard` + `longContext`) used when
+     * a run has many requests so tiered pricing preserves per-request thresholds
+     * and reconciles exactly to `usage` without an unbounded array payload.
+     */
+    tieredUsage: platformAiTieredUsageSchema.optional(),
     fixedComponents: z.array(z.string().trim().min(1).max(100)).max(50).default([]),
     providerRequestId: z.string().trim().min(1).max(500).nullable().default(null),
     providerReportedCostNanodollars: aiNanodollarsSchema.nullable().default(null),
@@ -826,10 +1420,14 @@ export type AiNanodollars = z.infer<typeof aiNanodollarsSchema>;
 export type PlatformAiProvider = z.infer<typeof platformAiProviderSchema>;
 export type PlatformAiSurface = z.infer<typeof platformAiSurfaceSchema>;
 export type PlatformAiTokenUsage = z.infer<typeof platformAiTokenUsageSchema>;
+export type PlatformAiTieredUsage = z.infer<typeof platformAiTieredUsageSchema>;
 export type PlatformAiPriceRates = z.infer<typeof platformAiPriceRatesSchema>;
 export type PlatformAiRatesSource = z.infer<typeof platformAiRatesSourceSchema>;
 export type PlatformAiCredentialAuthMethod = z.infer<
   typeof platformAiCredentialAuthMethodSchema
+>;
+export type PlatformAiCredentialKind = z.infer<
+  typeof platformAiCredentialKindSchema
 >;
 export type PlatformAiModelPricingCatalogEntry = z.infer<
   typeof platformAiModelPricingCatalogEntrySchema
@@ -838,6 +1436,10 @@ export type PlatformAiModelPricingCatalog = z.infer<
   typeof platformAiModelPricingCatalogSchema
 >;
 export type PlatformAiCapacityCredentialCreate = z.infer<typeof platformAiCapacityCredentialCreateSchema>;
+export type PlatformAiCapacityCredentialModelsUpdate = z.infer<
+  typeof platformAiCapacityCredentialModelsUpdateSchema
+>;
+export type PlatformAiConnectableModel = z.infer<typeof platformAiConnectableModelSchema>;
 export type PlatformAiCapacityCredentialAuthorizationCreate = z.infer<
   typeof platformAiCapacityCredentialAuthorizationCreateSchema
 >;

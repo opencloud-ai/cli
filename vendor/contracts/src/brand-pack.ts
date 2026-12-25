@@ -149,6 +149,14 @@ export const brandManifestSchema = z
         support: emailAddress,
         privacy: emailAddress,
         abuse: emailAddress,
+        /**
+         * The scheduling page behind "Book a consultation" on /pricing.
+         * `null` sends that button to the page's quote form instead.
+         */
+        consultationUrl: z
+          .url({ protocol: /^https$/ })
+          .max(300)
+          .nullable(),
       })
       .strict(),
     email: z
@@ -179,8 +187,10 @@ export const brandManifestSchema = z
       .strict(),
     assets: z
       .object({
-        /** Wordmark for designers and documentation; not served yet. */
+        /** Full horizontal lockup for designers and documentation; not served directly. */
         logo: svgPath.nullable(),
+        /** Outlined SVG wordmark (`fill="currentColor"`) rendered beside the mark on pages that do not load the brand font. */
+        wordmark: svgPath.nullable(),
         /** Square mark rendered beside the product name. */
         mark: imagePath,
         favicon: pngPath,
@@ -195,6 +205,12 @@ export const brandManifestSchema = z
       .object({
         /** How the hosted Agent is labelled in its interface. */
         name: displayName,
+        /** Initial installation default; an administrator's saved choice wins. */
+        defaultHarnessVersion: z.enum([
+          "opencloud-codex-ai-sdk-harness-v3",
+          "opencloud-claude-code-harness-v1",
+          "opencloud-opencode2-harness-v1",
+        ]),
         /** Extra system guidance naming the product; `null` adds none. */
         promptFragment: z.string().trim().min(1).max(2_000).nullable(),
       })
@@ -207,6 +223,12 @@ export const brandManifestSchema = z
         serverName: displayName,
         toolNameSegment: z.string().regex(/^[a-z][a-z0-9]{1,30}$/),
         skillResourceName: z.string().regex(/^[a-z][a-z0-9-]{1,60}$/),
+        /**
+         * The brand publishes the `opencloud-ai/agent-plugins` client plugin,
+         * whose connector names this brand's MCP host. Without one, agent
+         * text points people at the hosted connector only.
+         */
+        clientPlugin: z.boolean(),
       })
       .strict(),
     domainChallengeLabel: z.string().regex(/^_[a-z0-9][a-z0-9-]{0,61}$/),
@@ -246,11 +268,30 @@ export type BrandManifest = z.infer<typeof brandManifestSchema>;
 export const brandEmailPlaceholders = [
   "projectName",
   "organisationName",
+  "appName",
   "expiresAt",
   "amount",
   "cadence",
   "claimDeadline",
   "benefitEnd",
+  "percent",
+  "bill",
+  "limit",
+  "resetsAt",
+  "supportEmail",
+  "resource",
+  "used",
+  "total",
+  "usedHours",
+  "totalHours",
+  "lead",
+  "reloadAmount",
+  "threshold",
+  "monthlyCap",
+  "webhookName",
+  "failingSince",
+  "pausesAt",
+  "graceDays",
 ] as const;
 
 const copy = (maximum = 400) =>
@@ -289,6 +330,13 @@ export const brandEmailCopySchema = z
         textAddressLabel: copy(40),
         privateLabel: copy(40),
         publicLabel: copy(40),
+        /**
+         * Lowercase words the onboarding confirmation and launch pages use
+         * mid-sentence for what the request creates ("project", "app") and
+         * who asked for it ("coding agent", "AI").
+         */
+        appNoun: copy(40).regex(/^[a-z][a-z ]*$/),
+        agentNoun: copy(40).regex(/^[a-zA-Z][a-zA-Z ]*$/),
       })
       .strict(),
     organisationInvitation: z
@@ -301,6 +349,27 @@ export const brandEmailCopySchema = z
         roleLabel: copy(40),
         adminRole: copy(40),
         memberRole: copy(40),
+        recipientLabel: copy(40),
+        instruction: copy(),
+        action: copy(80),
+        linkHint: copy(120),
+        footnote: copy(),
+        textInstruction: copy(),
+        textFootnote: copy(),
+      })
+      .strict(),
+    /** An invitation to use or administer one app (personal installations). */
+    appInvitation: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        useIntro: copy(),
+        adminIntro: copy(),
+        appLabel: copy(40),
+        accessLabel: copy(40),
+        useAccess: copy(40),
+        adminAccess: copy(40),
         recipientLabel: copy(40),
         instruction: copy(),
         action: copy(80),
@@ -351,6 +420,349 @@ export const brandEmailCopySchema = z
         textSummary: copy(),
         textAction: copy(120),
         textFootnote: copy(),
+      })
+      .strict(),
+    /** Words the spending-limit emails share for each billed resource and its amounts. */
+    spendingUsage: z
+      .object({
+        /** Each resource inside a sentence, such as "its included database storage". */
+        databaseResource: copy(60),
+        filesResource: copy(60),
+        emailResource: copy(60),
+        functionsResource: copy(60),
+        containerVcpuResource: copy(60),
+        containerMemoryResource: copy(60),
+        containerImagesResource: copy(60),
+        containerImageBuildsResource: copy(60),
+        /** An amount of storage, `{used}` of `{total}`, in GB. */
+        storageAmount: copy(80),
+        /** The same as the period's average so far, where nothing else in the sentence says so. */
+        storageAverageAmount: copy(80),
+        /** `{used}` of `{total}` email recipients. */
+        emailAmount: copy(80),
+        /**
+         * Function time as hours of running time, `{usedHours}` of
+         * `{totalHours}`, with `{used}` of `{total}` GB-hours alongside, as
+         * Billing shows it.
+         */
+        functionsAmount: copy(140),
+        /** Container CPU allocation, `{used}` of `{total}` vCPU-hours. */
+        containerVcpuAmount: copy(80),
+        /** Container memory allocation, `{used}` of `{total}` GiB-hours. */
+        containerMemoryAmount: copy(80),
+        /** Container image build compute, `{used}` of `{total}` build vCPU-hours. */
+        containerImageBuildsAmount: copy(80),
+        /** Agent Sandbox hours override allowance, `{used}` of `{total}` hours. */
+        sandboxHoursAmount: copy(80),
+        /** Instead of an app's name: use outside any app (files attached in Agent chats), named as on Billing. */
+        outsideApps: copy(60),
+        /** A deleted app's `{appName}`, marked as on Billing. */
+        deletedApp: copy(80),
+      })
+      .strict(),
+    /**
+     * To organisation admins when the bill so far reaches 80%, 95% or 99% of
+     * the spending limit, or, without a bill (a trial, an exempt organisation,
+     * one whose subscription ended or never started), when a resource reaches
+     * that share of its included amount.
+     */
+    spendingWarning: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        intro: copy(),
+        organisationLabel: copy(40),
+        billLabel: copy(40),
+        limitLabel: copy(40),
+        resetsLabel: copy(40),
+        consequence: copy(),
+        instruction: copy(),
+        /** When a platform administrator set the limit, so admins can't raise it on Billing. */
+        supportInstruction: copy(),
+        /** Without a bill: `{percent}` of the included `{resource}`. */
+        includedSubject: copy(160),
+        includedHeading: copy(120),
+        includedIntro: copy(),
+        /**
+         * Labels for how much of the resource is used, and for the app that
+         * used the most of it: `mostlyLabel` when that is more than half,
+         * otherwise `biggestShareLabel`. `contributorValue` is that row's
+         * `{appName}` with its `{amount}`.
+         */
+        usedLabel: copy(40),
+        mostlyLabel: copy(40),
+        biggestShareLabel: copy(40),
+        contributorValue: copy(80),
+        /** What a pause would take: for a trial, and for anyone else without a bill. */
+        trialConsequence: copy(),
+        includedConsequence: copy(),
+        /** For a paying Pro workspace with extra usage off: `{graceDays}` days running without growing, then the pause. */
+        graceConsequence: copy(),
+        /** The way out, as Billing shows it for the subscription's status. */
+        trialInstruction: copy(),
+        paymentInstruction: copy(),
+        incompleteInstruction: copy(),
+        subscriptionInstruction: copy(),
+        extraUsageOffInstruction: copy(),
+        thresholdPaymentInstruction: copy(),
+        startInstruction: copy(),
+        includedInstruction: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /**
+     * To organisation admins when every app pauses: at the spending limit, or,
+     * without a bill (a trial, an organisation whose subscription ended or
+     * needs a payment, or an exempt organisation), over an included amount.
+     * Each way out matches what Billing shows for the subscription's status.
+     */
+    spendingPaused: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        limitIntro: copy(),
+        trialIntro: copy(),
+        includedIntro: copy(),
+        organisationLabel: copy(40),
+        billLabel: copy(40),
+        limitLabel: copy(40),
+        resetsLabel: copy(40),
+        kept: copy(),
+        limitInstruction: copy(),
+        /** When a platform administrator set the limit, so admins can't raise it on Billing. */
+        supportLimitInstruction: copy(),
+        trialInstruction: copy(),
+        /** The subscription's last payment failed (past due or unpaid): updating the payment method lifts the pause. */
+        paymentInstruction: copy(),
+        /** The subscription isn't complete (incomplete or paused): finishing it in the billing portal lifts the pause. */
+        incompleteInstruction: copy(),
+        /** When the organisation's subscription ended: subscribing again lifts the pause. */
+        subscriptionInstruction: copy(),
+        /** An active Pro workspace with extra usage switched off: switching it on lifts the pause. */
+        extraUsageOffInstruction: copy(),
+        /** An active Pro workspace with an unpaid automatic extra-usage charge: paying it ("Pay now") lifts the pause. */
+        thresholdPaymentInstruction: copy(),
+        /** An organisation that never subscribed: starting a subscription lifts the pause. */
+        startInstruction: copy(),
+        /** An exempt organisation: only support can help. */
+        includedInstruction: copy(),
+        /**
+         * The app that used the most of what paused the apps, `{appName}`
+         * with `{amount}` of that resource (email sent, storage held on
+         * average, Function time run), after a `{lead}`: `mostOfItLead` when
+         * that is more than half, otherwise `biggestShareLead`.
+         */
+        mostOfItLead: copy(40),
+        biggestShareLead: copy(40),
+        contributorEmail: copy(),
+        contributorStorage: copy(),
+        contributorFunctions: copy(),
+        contributorCompute: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /**
+     * To workspace admins when Agent Sandbox compute approaches 80%, 95% or 99%
+     * of its allowance (included container compute, an admin sandbox-hours
+     * override, or the workspace's monthly spending limit). Live apps keep
+     * running when sandboxes stop.
+     */
+    sandboxSpendingWarning: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        includedIntro: copy(),
+        overrideIntro: copy(),
+        moneySubject: copy(160),
+        moneyHeading: copy(120),
+        moneyIntro: copy(),
+        organisationLabel: copy(40),
+        usedLabel: copy(40),
+        billLabel: copy(40),
+        limitLabel: copy(40),
+        resetsLabel: copy(40),
+        includedConsequence: copy(),
+        moneyConsequence: copy(),
+        trialInstruction: copy(),
+        paymentInstruction: copy(),
+        incompleteInstruction: copy(),
+        subscriptionInstruction: copy(),
+        extraUsageOffInstruction: copy(),
+        thresholdPaymentInstruction: copy(),
+        startInstruction: copy(),
+        includedInstruction: copy(),
+        overrideInstruction: copy(),
+        moneyInstruction: copy(),
+        supportMoneyInstruction: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /**
+     * To workspace admins when Agent Sandboxes reach 100% of their compute
+     * allowance or monthly spending limit and stop while live apps keep running.
+     */
+    sandboxSpendingLimitReached: z
+      .object({
+        subject: copy(160),
+        moneySubject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        includedIntro: copy(),
+        overrideIntro: copy(),
+        moneyIntro: copy(),
+        organisationLabel: copy(40),
+        usedLabel: copy(40),
+        billLabel: copy(40),
+        limitLabel: copy(40),
+        resetsLabel: copy(40),
+        kept: copy(),
+        trialInstruction: copy(),
+        paymentInstruction: copy(),
+        incompleteInstruction: copy(),
+        subscriptionInstruction: copy(),
+        extraUsageOffInstruction: copy(),
+        thresholdPaymentInstruction: copy(),
+        startInstruction: copy(),
+        includedInstruction: copy(),
+        overrideInstruction: copy(),
+        moneyInstruction: copy(),
+        supportMoneyInstruction: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /**
+     * To workspace admins once when a paying Pro workspace with extra usage
+     * off goes over an included amount: the apps keep running until
+     * `{pausesAt}`, and no app can be created or container scaled up meanwhile.
+     */
+    spendingOverIncluded: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        intro: copy(),
+        organisationLabel: copy(80),
+        usedLabel: copy(80),
+        mostlyLabel: copy(80),
+        biggestShareLabel: copy(80),
+        contributorValue: copy(160),
+        pausesLabel: copy(80),
+        restriction: copy(),
+        extraUsageOffInstruction: copy(),
+        paymentInstruction: copy(),
+        otherInstruction: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /** To organisation admins when the apps paused for spending run again. */
+    spendingResumed: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        intro: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /** To workspace admins when an automatic extra-usage charge fails, needs bank confirmation, or is disputed. */
+    thresholdChargeActionRequired: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        failedIntro: copy(),
+        requiresActionIntro: copy(),
+        disputedIntro: copy(),
+        workspaceLabel: copy(80),
+        amountLabel: copy(80),
+        nextStep: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /** To a workspace's admins when its Workspace AI credit runs low (`low`) or out (`empty`); `{amount}` is what's left. */
+    aiLowBalance: z
+      .object({
+        lowSubject: copy(160),
+        emptySubject: copy(160),
+        eyebrow: copy(80),
+        lowHeading: copy(120),
+        emptyHeading: copy(120),
+        lowIntro: copy(),
+        emptyIntro: copy(),
+        workspaceLabel: copy(80),
+        remainingLabel: copy(80),
+        /** Only while auto-reload is on: {reloadAmount}, {threshold} and {monthlyCap}. */
+        autoReloadOn: copy(),
+        nextStep: copy(),
+        /** Used instead of `nextStep` when `workspace-ai-topups` is enabled for the workspace. */
+        nextStepWithTopups: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /** To a workspace's admins when an auto-reload couldn't be charged and auto-reload turned off; {amount} is the reload. */
+    aiAutoReloadFailed: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        intro: copy(),
+        workspaceLabel: copy(80),
+        amountLabel: copy(80),
+        nextStep: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /** To a workspace's admins when auto-reload turned off after a plan change made the configured pack unavailable; {amount} is the reload pack. */
+    aiAutoReloadPackUnavailable: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        intro: copy(),
+        workspaceLabel: copy(80),
+        amountLabel: copy(80),
+        nextStep: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
+      })
+      .strict(),
+    /** To a workspace's admins when an alert webhook is switched off after 3 days of failed deliveries; `{webhookName}`, `{failingSince}`. */
+    alertWebhookDisabled: z
+      .object({
+        subject: copy(160),
+        eyebrow: copy(80),
+        heading: copy(120),
+        intro: copy(),
+        workspaceLabel: copy(80),
+        webhookLabel: copy(80),
+        addressLabel: copy(80),
+        failingSinceLabel: copy(80),
+        instruction: copy(),
+        action: copy(80),
+        footnote: copy(),
+        textAction: copy(120),
       })
       .strict(),
   })
@@ -692,6 +1104,7 @@ export interface BrandPack extends Omit<BrandManifest, "assets" | "content"> {
   readonly id: BrandPackId;
   readonly assets: {
     readonly mark: BrandImage;
+    readonly wordmark: BrandImage | null;
     readonly favicon: BrandImage;
     readonly appIcon: BrandImage;
     readonly notificationIcon: BrandImage;
@@ -709,7 +1122,8 @@ export interface BrandPack extends Omit<BrandManifest, "assets" | "content"> {
   readonly homeCopy: BrandHomeCopy | null;
 }
 
-const contentPageMetaKeys = ["title", "description", "eyebrow", "updated"];
+const requiredPageMetaKeys = ["title", "description", "eyebrow"];
+const legalPageMetaKeys = [...requiredPageMetaKeys, "updated"];
 
 /** Parses `---`-delimited `key: value` front matter followed by a body. */
 export function parseBrandDocument(
@@ -819,6 +1233,7 @@ export function loadBrandPack(id: string): BrandPack {
     id: packId,
     assets: Object.freeze({
       mark: image(assets.mark),
+      wordmark: assets.wordmark ? image(assets.wordmark) : null,
       favicon: image(assets.favicon),
       appIcon: image(assets.appIcon),
       notificationIcon: image(assets.notificationIcon),
@@ -826,10 +1241,10 @@ export function loadBrandPack(id: string): BrandPack {
     }),
     assetPaths: assets,
     content: Object.freeze({
-      support: required(content.support, contentPageMetaKeys),
-      privacy: required(content.privacy, contentPageMetaKeys),
-      terms: required(content.terms, contentPageMetaKeys),
-      reportAbuse: document(content.reportAbuse, contentPageMetaKeys),
+      support: required(content.support, requiredPageMetaKeys),
+      privacy: required(content.privacy, legalPageMetaKeys),
+      terms: required(content.terms, legalPageMetaKeys),
+      reportAbuse: document(content.reportAbuse, legalPageMetaKeys),
     }),
     emailCopy,
     homeCopy,

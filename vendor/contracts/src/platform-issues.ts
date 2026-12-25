@@ -49,14 +49,47 @@ export const submitPlatformIssueRequestSchema = z
     details: z.string().trim().max(4_000).optional(),
     errorText: z.string().trim().max(4_000).optional(),
     appId: uuid.optional(),
+    organisationId: uuid.optional(),
     requestId: requestIdSchema.optional(),
     operationId: uuid.optional(),
+    runId: uuid.optional(),
+    threadId: uuid.optional(),
     command: z.string().trim().max(300).optional(),
+    notifyOnResolution: z.boolean().optional(),
     client: submitPlatformIssueClientSchema.optional(),
   })
   .strict();
 export type SubmitPlatformIssueRequest = z.infer<
   typeof submitPlatformIssueRequestSchema
+>;
+
+/** Preview input mirroring submission fields so the preview matches storage verbatim. */
+export const previewPlatformIssueRequestSchema = submitPlatformIssueRequestSchema;
+export type PreviewPlatformIssueRequest = z.infer<
+  typeof previewPlatformIssueRequestSchema
+>;
+
+export const platformIssuePreviewFieldSchema = z
+  .object({
+    key: z.string().trim().min(1).max(80),
+    label: z.string().trim().min(1).max(160),
+    value: z.string().max(4_000),
+  })
+  .strict();
+export type PlatformIssuePreviewField = z.infer<
+  typeof platformIssuePreviewFieldSchema
+>;
+
+export const previewPlatformIssueResponseSchema = z
+  .object({
+    summaryFields: z.array(platformIssuePreviewFieldSchema).min(1).max(20),
+    allStoredFields: z.array(platformIssuePreviewFieldSchema).min(1).max(30),
+    notAttachedNotice: z.string().trim().min(1).max(500),
+    autoCaptureNotice: z.string().trim().min(1).max(500).nullable(),
+  })
+  .strict();
+export type PreviewPlatformIssueResponse = z.infer<
+  typeof previewPlatformIssueResponseSchema
 >;
 
 /**
@@ -77,6 +110,7 @@ export const userPlatformIssueSchema = z.object({
   resolvedAt: timestamp.nullable(),
   /** True when the issue reached resolved or wont_fix since the caller last acknowledged updates. */
   notificationPending: z.boolean(),
+  notifyOnResolution: z.boolean().optional(),
 });
 export type UserPlatformIssue = z.infer<typeof userPlatformIssueSchema>;
 
@@ -128,4 +162,66 @@ export const ackPlatformIssueNotificationsResponseSchema = z.object({
 });
 export type AckPlatformIssueNotificationsResponse = z.infer<
   typeof ackPlatformIssueNotificationsResponseSchema
+>;
+
+export const customerPlatformUpdateIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .regex(/^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|submission:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i, "Invalid platform update ID");
+
+export const listCustomerPlatformUpdatesQuerySchema = z
+  .object({
+    workspaceId: uuid,
+    threadId: uuid.optional(),
+  })
+  .strict();
+export type ListCustomerPlatformUpdatesQuery = z.infer<
+  typeof listCustomerPlatformUpdatesQuerySchema
+>;
+
+/**
+ * Customer-safe resolved platform update rendered in OpenCloud Assistant's
+ * "Platform updates" section and on the matching interrupted Agent chat banner.
+ * Never includes internal admin notes or internal auto-captured issue numbers.
+ */
+export const customerPlatformUpdateSchema = z
+  .object({
+    id: customerPlatformUpdateIdSchema,
+    source: z.enum(["notice", "submission"]),
+    /** Present ONLY when this update corresponds to the caller's own submitted report. */
+    issueNumber: platformIssueNumberSchema.nullable(),
+    summary: z.string().trim().min(1).max(500),
+    conversationKind: z.enum(["app", "standalone"]).nullable(),
+    appId: uuid.nullable(),
+    appName: z.string().trim().min(1).max(200).nullable(),
+    threadId: uuid.nullable(),
+    failedRunId: uuid.nullable(),
+    canContinue: z.boolean(),
+    continueTargetPath: z.string().trim().min(1).max(300).nullable(),
+    continueDraft: z.string().trim().min(1).max(500).nullable(),
+    resolvedAt: timestamp,
+  })
+  .strict();
+export type CustomerPlatformUpdate = z.infer<
+  typeof customerPlatformUpdateSchema
+>;
+
+export const listCustomerPlatformUpdatesResponseSchema = z
+  .object({
+    updates: z.array(customerPlatformUpdateSchema).max(50),
+  })
+  .strict();
+export type ListCustomerPlatformUpdatesResponse = z.infer<
+  typeof listCustomerPlatformUpdatesResponseSchema
+>;
+
+export const ackCustomerPlatformUpdateResponseSchema = z
+  .object({
+    acknowledged: z.boolean(),
+  })
+  .strict();
+export type AckCustomerPlatformUpdateResponse = z.infer<
+  typeof ackCustomerPlatformUpdateResponseSchema
 >;

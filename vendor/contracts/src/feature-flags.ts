@@ -132,10 +132,28 @@ export const platformFeatureFlags = {
       "Allow selecting Cloudflare Browser Run as a cloud Browser engine inside Chat extensions (requires chat-extensions and host Cloudflare Browser Run credentials).",
     defaultEnabled: false,
   },
+  "chat-extensions-browser-proxy": {
+    label: "Browser proxy",
+    description:
+      "Allow workspace administrators to configure an outbound HTTP, HTTPS, or SOCKS5 proxy for local Chromium Chat extension Browser sessions (requires chat-extensions).",
+    defaultEnabled: false,
+  },
   "realtime-dev-preview": {
     label: "Realtime in development previews",
     description:
       "Allow apps using SDK 2.10.0 or later to use Realtime inside isolated development preview sessions.",
+    defaultEnabled: false,
+  },
+  "workspace-agent-visibility": {
+    label: "Workspace agent visibility",
+    description:
+      "Allow Workspace Assistant, Personal Agent Sandboxes, CLI, and MCP callers to list and read curated live work digests of agents they have access to in the same workspace.",
+    defaultEnabled: false,
+  },
+  "dashboard-replay-unmask": {
+    label: "Unmasked dashboard session replay",
+    description:
+      "Record readable dashboard UI text and non-password inputs in OpenPanel session replays for testing while keeping secrets, tokens, credentials, terminals, email bodies, and embedded app previews blocked. Off by default; fails closed.",
     defaultEnabled: false,
   },
 } as const satisfies Record<
@@ -144,7 +162,7 @@ export const platformFeatureFlags = {
 >;
 
 export const platformFeatureFlagKeySchema = z.enum([
-  "chatgpt-sign-in", "claude-sign-in", "container-compute", "container-image-builds", "container-app-network", "container-rolling-deploys", "container-volume-backups", "container-scaling-rules", "workspace-ai-topups", "workspace-ai-autoreload", "workspace-pro-price-migration", "agent-sandbox", "agent-sandbox-chatgpt-chat", "workspace-assistant", "agent-workbench-trace", "workspace-audit-log", "mobile-app", "object-storage-s3", "google-ads-integration", "chat-extensions", "chat-extensions-cloudflare-browser", "realtime-dev-preview",
+  "chatgpt-sign-in", "claude-sign-in", "container-compute", "container-image-builds", "container-app-network", "container-rolling-deploys", "container-volume-backups", "container-scaling-rules", "workspace-ai-topups", "workspace-ai-autoreload", "workspace-pro-price-migration", "agent-sandbox", "agent-sandbox-chatgpt-chat", "workspace-assistant", "agent-workbench-trace", "workspace-audit-log", "mobile-app", "object-storage-s3", "google-ads-integration", "chat-extensions", "chat-extensions-cloudflare-browser", "chat-extensions-browser-proxy", "realtime-dev-preview", "workspace-agent-visibility", "dashboard-replay-unmask",
 ]);
 export type PlatformFeatureFlagKey = z.infer<typeof platformFeatureFlagKeySchema>;
 export const platformFeatureFlagKeys = platformFeatureFlagKeySchema.options;
@@ -322,7 +340,7 @@ export type PlatformJsonFeatureFlagValue = AiModelsFlagValue;
 
 /** Any flag an administrator can set: on/off or JSON. */
 export const platformAnyFeatureFlagKeySchema = z.enum([
-  "chatgpt-sign-in", "claude-sign-in", "container-compute", "container-image-builds", "container-app-network", "container-rolling-deploys", "container-volume-backups", "container-scaling-rules", "workspace-ai-topups", "workspace-ai-autoreload", "workspace-pro-price-migration", "agent-sandbox", "agent-sandbox-chatgpt-chat", "workspace-assistant", "agent-workbench-trace", "workspace-audit-log", "mobile-app", "object-storage-s3", "google-ads-integration", "chat-extensions", "chat-extensions-cloudflare-browser", "realtime-dev-preview", "ai-models",
+  "chatgpt-sign-in", "claude-sign-in", "container-compute", "container-image-builds", "container-app-network", "container-rolling-deploys", "container-volume-backups", "container-scaling-rules", "workspace-ai-topups", "workspace-ai-autoreload", "workspace-pro-price-migration", "agent-sandbox", "agent-sandbox-chatgpt-chat", "workspace-assistant", "agent-workbench-trace", "workspace-audit-log", "mobile-app", "object-storage-s3", "google-ads-integration", "chat-extensions", "chat-extensions-cloudflare-browser", "chat-extensions-browser-proxy", "realtime-dev-preview", "workspace-agent-visibility", "dashboard-replay-unmask", "ai-models",
 ]);
 export type PlatformAnyFeatureFlagKey = z.infer<typeof platformAnyFeatureFlagKeySchema>;
 

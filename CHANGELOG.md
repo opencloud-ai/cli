@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.33.1
+
+- Reliability fixes for sandboxes, shared temp directories, and local disk errors:
+  - Re-anchor non-mount-point mutation journal witnesses automatically when a
+    remount changes `st_dev` uniformly while root, `entries`, and `locks`
+    inodes/ownership and `binding.json` remain identical (`MUTATION_JOURNAL_ROOT_CHANGED`).
+  - Allow `saveSession` to write mode-`0600` session files directly in sticky or
+    foreign-owned directories such as `/tmp` without failing `chmod` (`EPERM`)
+    or creating `.gitignore` there.
+  - Exclude local `ENOSPC` / `EDQUOT` disk-full failures from automatic platform
+    error reports while keeping API 5xx errors reportable.
+  - Includes the monorepo `AppDomainBinding.statusSummary` schema so
+    `opencloud app domain get|add|check` accept `statusSummary` cleanly.
+
 ## 3.33.0
 
 - Personal Agent Sandbox release origin forwarding:

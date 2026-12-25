@@ -79,7 +79,8 @@ export interface BundleWarning {
     | "UNDECLARED_FUNCTION_ENTRYPOINT"
     | "FRONTEND_SDK_NOT_REFERENCED"
     | "FRONTEND_BUILT_BY_PLATFORM"
-    | "CONTAINER_BUILT_BY_PLATFORM";
+    | "CONTAINER_BUILT_BY_PLATFORM"
+    | "EMAIL_SENDING_ONLY_NO_REPLY_TO";
   path: string;
   message: string;
 }
@@ -108,6 +109,11 @@ export interface BundleOptions {
    * builds so app-ID mismatches report cleanly even when images were not built.
    */
   expectedAppId?: string;
+  /**
+   * SDK version assigned to an authored manifest that does not pin
+   * `runtime.sdk.version`. Defaults to `OPEN_CLOUD_SDK_VERSION`.
+   */
+  defaultSdkVersion?: string;
 }
 
 interface BundleSelection {
@@ -160,7 +166,8 @@ export async function buildBundle(
   }
   raw.runtime ??= {};
   raw.runtime.sdk ??= {};
-  raw.runtime.sdk.version ??= OPEN_CLOUD_SDK_VERSION;
+  raw.runtime.sdk.version ??=
+    options.defaultSdkVersion ?? OPEN_CLOUD_SDK_VERSION;
   raw.migrations ??= [];
   for (const migration of raw.migrations) {
     if (!migration.file) throw new Error("Every migration needs a file");
@@ -270,6 +277,7 @@ export async function buildBundle(
         ]
       : await findFrontendSdkWarnings(manifest, selection)),
     ...unbuiltContainerWarnings,
+    ...findEmailManifestWarnings(manifest, sourceManifest),
     ...functionWarnings,
   ].sort((left, right) => comparePaths(left.path, right.path));
   const sourceFiles = [sourceManifest, ...selection.files.keys()].sort(
@@ -1492,6 +1500,23 @@ async function findUndeclaredConventionalFiles(
     }
   }
   return warnings.sort((left, right) => comparePaths(left.path, right.path));
+}
+
+function findEmailManifestWarnings(
+  manifest: OpenCloudManifest,
+  manifestPath: string,
+): BundleWarning[] {
+  const warnings: BundleWarning[] = [];
+  for (const address of manifest.email?.addresses ?? []) {
+    if (!address.function && !address.replyTo) {
+      warnings.push({
+        code: "EMAIL_SENDING_ONLY_NO_REPLY_TO",
+        path: manifestPath,
+        message: `Email alias "${address.name}" is sending-only with no inbound handler; pass replyTo in email.send() or attach an inbound system function so replies reach a monitored inbox.`,
+      });
+    }
+  }
+  return warnings;
 }
 
 async function conventionalFiles(

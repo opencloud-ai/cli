@@ -300,6 +300,19 @@ export class ControlPlaneTransport {
     requestPath: string,
     options: AbortableRequestOptions = {},
   ): Promise<ArrayBuffer> {
+    const { bytes } = await this.readFile(requestPath, options);
+    return bytes;
+  }
+
+  /** Reads raw bytes along with content-type and optional decoded x-opencloud-file-name metadata. */
+  async readFile(
+    requestPath: string,
+    options: AbortableRequestOptions = {},
+  ): Promise<{
+    readonly bytes: ArrayBuffer;
+    readonly contentType: string;
+    readonly fileName: string | null;
+  }> {
     const composed = composeRequestSignal(
       options.signal,
       options.timeoutMs ?? this.defaultTimeoutMs,
@@ -314,10 +327,45 @@ export class ControlPlaneTransport {
       if (!response.ok) {
         throw apiErrorFromResponse(response, await responseBody(response));
       }
-      return await response.arrayBuffer();
+      const rawContentType =
+        response.headers.get("content-type")?.split(";")[0]?.trim() ||
+        "application/octet-stream";
+      const encodedName = response.headers.get("x-opencloud-file-name");
+      let fileName: string | null = null;
+      if (encodedName) {
+        try {
+          const decoded = decodeURIComponent(encodedName).trim();
+          if (decoded) fileName = decoded;
+        } catch {
+          fileName = null;
+        }
+      }
+      return {
+        bytes: await response.arrayBuffer(),
+        contentType: rawContentType,
+        fileName,
+      };
     } finally {
       composed.cleanup();
     }
+  }
+
+  /** Uploads a raw binary body (Blob, File, or bytes) via PUT and parses the JSON response. */
+  putRaw<T = unknown>(
+    path: string,
+    body: BodyInit,
+    options: MutationRequestOptions<T> & {
+      readonly contentType?: string | undefined;
+    } = {},
+  ): Promise<T> {
+    const contentType = options.contentType?.trim() || "application/octet-stream";
+    return this.send("PUT", path, {
+      ...options,
+      body,
+      headers: { "content-type": contentType },
+      idempotencyKey:
+        options.idempotencyKey ?? this.options.createIdempotencyKey(),
+    });
   }
 
   private async open(

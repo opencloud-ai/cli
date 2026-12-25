@@ -3,6 +3,7 @@ import {
   appAiCredentialSourceSchema,
   appStateSchema,
   appVisibilitySchema,
+  deploymentReleasedFromSchema,
   deploymentStateSchema,
   operationStateSchema,
 } from "./api-core.js";
@@ -57,6 +58,8 @@ export const controlPlaneAppDeploymentTruthSchema = z
       .object({
         id: uuid,
         version: z.string(),
+        description: z.string().nullable().optional(),
+        releasedFrom: deploymentReleasedFromSchema.nullable().optional(),
         artifactSha256: sha256,
         state: deploymentStateSchema,
         activatedAt: z.string().nullable(),

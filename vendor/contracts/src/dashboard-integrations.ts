@@ -152,6 +152,48 @@ export const googleAdsCustomerSchema = z.object({
   timeZone: z.string().max(200).nullable(),
 });
 
+export const googleDriveFileIdSchema = z
+  .string()
+  .trim()
+  .regex(/^[A-Za-z0-9._-]{1,256}$/, "Google Drive file ID is invalid")
+  .refine((value) => !/^\.+$/.test(value), "Google Drive file ID is invalid");
+
+export const googleDriveFileDownloadQuerySchema = z
+  .object({
+    maxBytes: z.coerce.number().int().min(1).max(100_000_000).optional(),
+  })
+  .strict();
+
+export const googleDrivePickerSessionRequestSchema = z
+  .object({
+    connectionId: uuid.optional(),
+  })
+  .strict();
+
+export const googleDrivePickerSessionSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("ready"),
+    connectionId: uuid,
+    accountLabel: z.string().min(1).max(320),
+    accessToken: z.string().min(1).max(8_192),
+    apiKey: z.string().min(1).max(512),
+    appId: z.string().min(1).max(128),
+  }),
+  z.object({
+    status: z.literal("connect_required"),
+    existingConnectionId: uuid.nullable(),
+    reason: z.string().min(1).max(500),
+  }),
+  z.object({
+    status: z.literal("unavailable"),
+    reason: z.string().min(1).max(500),
+  }),
+]);
+
+export type GoogleDrivePickerSession = z.infer<
+  typeof googleDrivePickerSessionSchema
+>;
+
 export const bankAccountSummarySchema = z.object({
   id: z.string().min(1).max(1_024),
   label: boundedLabel,
@@ -226,8 +268,8 @@ export const telegramPairingDestinationSchema = z.object({
   expiresAt: timestamp,
 });
 
-/** Providers people connect. OpenRouter is API-key only. */
-export const aiProviderSchema = z.enum(["openai", "anthropic", "openrouter"]);
+/** Providers people connect. OpenRouter and Google Gemini are API-key only. */
+export const aiProviderSchema = z.enum(["openai", "anthropic", "openrouter", "google"]);
 export const aiAuthMethodSchema = z.enum([
   "device_oauth",
   "manual_oauth",
@@ -319,26 +361,24 @@ export const aiAuthorizationSchema = z.discriminatedUnion("method", [
   }),
 ]);
 
-export const aiIntegrationOverviewSchema = z.object({
-  schemaVersion: z.literal(1),
-  providers: z
+export const aiIntegrationProviderDescriptorSchema = z.object({
+  id: aiProviderSchema,
+  displayName: z.string().min(1).max(200),
+  authMethods: z
     .array(
       z.object({
-        id: aiProviderSchema,
-        displayName: z.string().min(1).max(200),
-        authMethods: z
-          .array(
-            z.object({
-              method: aiAuthMethodSchema,
-              label: z.string().min(1).max(200),
-              available: z.boolean(),
-              unavailableReason: z.string().min(1).max(500).nullable(),
-            }),
-          )
-          .max(10),
+        method: aiAuthMethodSchema,
+        label: z.string().min(1).max(200),
+        available: z.boolean(),
+        unavailableReason: z.string().min(1).max(500).nullable(),
       }),
     )
     .max(10),
+});
+
+export const aiIntegrationOverviewSchema = z.object({
+  schemaVersion: z.literal(1),
+  providers: z.array(aiIntegrationProviderDescriptorSchema).max(10),
   models: z
     .array(
       z.object({

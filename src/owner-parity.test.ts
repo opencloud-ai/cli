@@ -14,8 +14,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError } from "./api-client.js";
-import { apiErrorFromResponse } from "../vendor/control-plane-client/src/errors.js";
+import { ApiError, apiErrorFromResponse } from "./api-client.js";
 import { withCliHeaders } from "./cli-http.js";
 import { hintOf, withHint } from "./cli-contract-error.js";
 import { isReportableFailure } from "./error-reports.js";

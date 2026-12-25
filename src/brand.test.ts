@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -108,9 +108,13 @@ describe("brand text", () => {
   it("knows every top-level command of the released command surface", () => {
     const root = fileURLToPath(new URL("..", import.meta.url));
     const { version } = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as { version: string };
-    const surface = JSON.parse(
-      readFileSync(path.join(root, "scripts", `public-cli-${version}-command-surface.json`), "utf8"),
-    ) as { groups: string[]; commands: string[] };
+    const mirrorSurface = path.join(root, "scripts", `public-cli-${version}-command-surface.json`);
+    const monorepoSurface = path.join(root, "..", "..", "scripts", "public-cli-command-surface.json");
+    const surfacePath = existsSync(mirrorSurface) ? mirrorSurface : monorepoSurface;
+    const surface = JSON.parse(readFileSync(surfacePath, "utf8")) as {
+      groups: string[];
+      commands: string[];
+    };
     const topLevel = new Set(
       [...surface.groups, ...surface.commands].map((entry) => entry.split("|")[0]!.split(" ")[1]!),
     );

@@ -155,38 +155,65 @@ export function loadSession(file: string): OpenCloudSession | null {
   throw new Error(`Invalid OpenCloud session file: ${file}`);
 }
 
+async function isSharedOrForeignDirectory(directory: string): Promise<boolean> {
+  if (process.platform === "win32") return false;
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const isRestricted = (metadata: { mode: number; uid: number }) =>
+    (metadata.mode & 0o1000) !== 0 || (uid !== null && metadata.uid !== uid);
+  const linkStat = await fs.lstat(directory);
+  if (isRestricted(linkStat)) return true;
+  if (linkStat.isSymbolicLink()) {
+    return isRestricted(await fs.stat(directory));
+  }
+  return false;
+}
+
 export async function saveSession(
   file: string,
   session: OpenCloudSession,
 ): Promise<void> {
   const directory = path.dirname(file);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-  await fs.chmod(directory, 0o700);
-  try {
-    await fs.writeFile(path.join(directory, ".gitignore"), "*\n!.gitignore\n", {
-      encoding: "utf8",
-      flag: "wx",
-      mode: 0o600,
-    });
-  } catch (error) {
-    if (
-      !error ||
-      typeof error !== "object" ||
-      !("code" in error) ||
-      error.code !== "EEXIST"
-    ) {
-      throw error;
+  if (!(await isSharedOrForeignDirectory(directory))) {
+    await fs.chmod(directory, 0o700);
+    try {
+      await fs.writeFile(
+        path.join(directory, ".gitignore"),
+        "*\n!.gitignore\n",
+        {
+          encoding: "utf8",
+          flag: "wx",
+          mode: 0o600,
+        },
+      );
+    } catch (error) {
+      if (
+        !error ||
+        typeof error !== "object" ||
+        !("code" in error) ||
+        error.code !== "EEXIST"
+      ) {
+        throw error;
+      }
     }
   }
 
   const temporary = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(temporary, `${JSON.stringify(session, null, 2)}\n`, {
-    encoding: "utf8",
-    flag: "wx",
-    mode: 0o600,
-  });
-  await fs.rename(temporary, file);
-  await fs.chmod(file, 0o600);
+  try {
+    const handle = await fs.open(temporary, "wx", 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(session, null, 2)}\n`, "utf8");
+      if (process.platform !== "win32") {
+        await handle.chmod(0o600);
+      }
+    } finally {
+      await handle.close();
+    }
+    await fs.rename(temporary, file);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function deleteSession(file: string): Promise<boolean> {

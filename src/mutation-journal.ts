@@ -4,6 +4,7 @@ import {
   constants as fsConstants,
   fstatSync,
   openSync,
+  promises as fsPromises,
   type Stats,
 } from "node:fs";
 import {
@@ -11,7 +12,6 @@ import {
   lstat,
   mkdir,
   open,
-  readFile,
   readdir,
   realpath,
   rename,
@@ -825,7 +825,7 @@ async function assertLinuxMountPoint(directory: string): Promise<void> {
   }
   let mountInfo: string;
   try {
-    mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+    mountInfo = await fsPromises.readFile("/proc/self/mountinfo", "utf8");
   } catch {
     throw new MutationJournalError(
       "UNSUPPORTED_MUTATION_JOURNAL_PLATFORM",
@@ -1472,6 +1472,125 @@ export class MutationRun {
   }
 }
 
+interface JournalDirectoryWitnessIdentity {
+  rootDev: string;
+  rootIno: string;
+  rootUid: string | null;
+  entriesDev: string;
+  entriesIno: string;
+  entriesUid: string | null;
+  locksDev: string;
+  locksIno: string;
+  locksUid: string | null;
+}
+
+function witnessMatchesIdentity(
+  witness: MutationJournalIdentityWitness,
+  current: JournalDirectoryWitnessIdentity,
+): boolean {
+  return (
+    witness.rootDev === current.rootDev &&
+    witness.rootIno === current.rootIno &&
+    witness.rootUid === current.rootUid &&
+    witness.entriesDev === current.entriesDev &&
+    witness.entriesIno === current.entriesIno &&
+    witness.entriesUid === current.entriesUid &&
+    witness.locksDev === current.locksDev &&
+    witness.locksIno === current.locksIno &&
+    witness.locksUid === current.locksUid
+  );
+}
+
+function isUniformDeviceOnlyRemount(
+  witness: MutationJournalIdentityWitness,
+  current: JournalDirectoryWitnessIdentity,
+): boolean {
+  return (
+    witness.rootIno === current.rootIno &&
+    witness.rootUid === current.rootUid &&
+    witness.entriesIno === current.entriesIno &&
+    witness.entriesUid === current.entriesUid &&
+    witness.locksIno === current.locksIno &&
+    witness.locksUid === current.locksUid &&
+    witness.rootDev === witness.entriesDev &&
+    witness.rootDev === witness.locksDev &&
+    current.rootDev === current.entriesDev &&
+    current.rootDev === current.locksDev &&
+    witness.rootDev !== current.rootDev
+  );
+}
+
+async function hasMatchingAnchoredBinding(
+  anchoredRoot: string,
+  witness: MutationJournalIdentityWitness,
+  expectedDev: number,
+  expectedUid: number | null,
+): Promise<boolean> {
+  const bindingFile = path.join(anchoredRoot, "binding.json");
+  try {
+    const opened = await openSecureRegularFile(bindingFile);
+    if (!opened) return false;
+    let raw: string;
+    try {
+      if (
+        opened.metadata.dev !== expectedDev ||
+        (expectedUid !== null && opened.metadata.uid !== expectedUid) ||
+        (process.platform !== "win32" && opened.metadata.nlink !== 1)
+      ) {
+        return false;
+      }
+      raw = await opened.handle.readFile("utf8");
+      const current = await openSecureRegularFile(bindingFile);
+      if (!current) return false;
+      try {
+        if (
+          current.metadata.dev !== opened.metadata.dev ||
+          current.metadata.ino !== opened.metadata.ino ||
+          (expectedUid !== null && current.metadata.uid !== expectedUid) ||
+          (process.platform !== "win32" && current.metadata.nlink !== 1)
+        ) {
+          return false;
+        }
+      } finally {
+        await current.handle.close();
+      }
+    } finally {
+      await opened.handle.close();
+    }
+    const binding = parseBinding(raw, bindingFile);
+    return (
+      binding.schemaVersion === 2 &&
+      binding.journalId === witness.journalId &&
+      binding.apiBaseSha256 === witness.apiBaseSha256 &&
+      binding.appId.toLowerCase() === witness.appId.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+function reanchorWitnessDevice(
+  witness: MutationJournalIdentityWitness,
+  newDev: string,
+): {
+  witness: MutationJournalIdentityWitness;
+  persisted:
+    | MutationJournalIdentityWitness
+    | Omit<MutationJournalIdentityWitness, "state">;
+} {
+  const updated: MutationJournalIdentityWitness = {
+    ...witness,
+    rootDev: newDev,
+    entriesDev: newDev,
+    locksDev: newDev,
+  };
+  if (updated.schemaVersion === 2) {
+    const { state: _legacyState, ...v2 } = updated;
+    return { witness: updated, persisted: v2 };
+  }
+  return { witness: updated, persisted: updated };
+}
+
 /** The journal's own random key for keyed digests; see MutationJournal.keyedDigest. */
 const DIGEST_KEY_FILE = "digest-key.json";
 
@@ -1651,30 +1770,49 @@ export class MutationJournal {
             "The configured mutation journal identity belongs to a different OpenCloud API or app",
           );
         }
-        if (
-          witness.rootDev !== String(rootAnchor.identity.dev) ||
-          witness.rootIno !== String(rootAnchor.identity.ino) ||
-          witness.rootUid !==
-            (rootAnchor.identity.uid === null
+        const currentIdentity: JournalDirectoryWitnessIdentity = {
+          rootDev: String(rootAnchor.identity.dev),
+          rootIno: String(rootAnchor.identity.ino),
+          rootUid:
+            rootAnchor.identity.uid === null
               ? null
-              : String(rootAnchor.identity.uid)) ||
-          witness.entriesDev !== String(entriesAnchor.identity.dev) ||
-          witness.entriesIno !== String(entriesAnchor.identity.ino) ||
-          witness.entriesUid !==
-            (entriesAnchor.identity.uid === null
+              : String(rootAnchor.identity.uid),
+          entriesDev: String(entriesAnchor.identity.dev),
+          entriesIno: String(entriesAnchor.identity.ino),
+          entriesUid:
+            entriesAnchor.identity.uid === null
               ? null
-              : String(entriesAnchor.identity.uid)) ||
-          witness.locksDev !== String(locksAnchor.identity.dev) ||
-          witness.locksIno !== String(locksAnchor.identity.ino) ||
-          witness.locksUid !==
-            (locksAnchor.identity.uid === null
+              : String(entriesAnchor.identity.uid),
+          locksDev: String(locksAnchor.identity.dev),
+          locksIno: String(locksAnchor.identity.ino),
+          locksUid:
+            locksAnchor.identity.uid === null
               ? null
-              : String(locksAnchor.identity.uid))
-        ) {
-          throw new MutationJournalError(
-            "MUTATION_JOURNAL_ROOT_CHANGED",
-            "The witnessed mutation journal root was replaced; no request was started",
-          );
+              : String(locksAnchor.identity.uid),
+        };
+        if (!witnessMatchesIdentity(witness, currentIdentity)) {
+          if (
+            !input.requireMountPoint &&
+            isUniformDeviceOnlyRemount(witness, currentIdentity) &&
+            (await hasMatchingAnchoredBinding(
+              rootAnchor.anchoredPath,
+              witness,
+              rootAnchor.identity.dev,
+              rootAnchor.identity.uid,
+            ))
+          ) {
+            const reanchored = reanchorWitnessDevice(
+              witness,
+              currentIdentity.rootDev,
+            );
+            await atomicWrite(witnessFile, reanchored.persisted);
+            witness = reanchored.witness;
+          } else {
+            throw new MutationJournalError(
+              "MUTATION_JOURNAL_ROOT_CHANGED",
+              "The witnessed mutation journal root was replaced; no request was started",
+            );
+          }
         }
       }
       const journal = new MutationJournal(

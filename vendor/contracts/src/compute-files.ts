@@ -24,12 +24,5 @@ export const computeUploadChunkHeadersSchema = z.object({
   "content-length": z.coerce.number().int().min(1).max(8_388_608),
   "x-opencloud-chunk-sha256": computeSha256Schema,
 }).strict();
-export const computeFileUploadOperations = {
-  begin: { method: "POST", path: "/_opencloud/files/uploads", input: computeInputUploadRequestSchema, output: computeUploadSessionSchema },
-  status: { method: "GET", path: "/_opencloud/files/uploads/{uploadSessionId}", output: computeUploadSessionSchema },
-  chunk: { method: "PUT", path: "/_opencloud/files/uploads/{uploadSessionId}/chunks", headers: computeUploadChunkHeadersSchema, output: computeUploadSessionSchema },
-  complete: { method: "POST", path: "/_opencloud/files/uploads/{uploadSessionId}/complete", output: computeUploadSessionSchema },
-  abort: { method: "DELETE", path: "/_opencloud/files/uploads/{uploadSessionId}", output: computeUploadSessionSchema },
-} as const;
 export type ComputeInputUploadRequest = z.infer<typeof computeInputUploadRequestSchema>;
 export type ComputeUploadSession = z.infer<typeof computeUploadSessionSchema>;

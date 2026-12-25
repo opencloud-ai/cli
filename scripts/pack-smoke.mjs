@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -35,11 +36,13 @@ function run(file, arguments_, options = {}) {
 }
 
 try {
-  const packed = run(
-    "npm",
-    ["pack", "--json", "--pack-destination", packageDirectory],
-    { cwd: root },
-  );
+  const reusePreparedDist =
+    process.env.OPENCLOUD_RELEASE_PREPARED === "1" &&
+    existsSync(path.join(root, "dist", "index.cjs"));
+  const packArgs = reusePreparedDist
+    ? ["pack", "--ignore-scripts", "--json", "--pack-destination", packageDirectory]
+    : ["pack", "--json", "--pack-destination", packageDirectory];
+  const packed = run("npm", packArgs, { cwd: root });
   const packResult = JSON.parse(packed.stdout);
   assert.equal(packResult.length, 1);
   const archive = path.join(packageDirectory, packResult[0].filename);

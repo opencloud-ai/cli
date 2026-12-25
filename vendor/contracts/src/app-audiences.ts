@@ -16,6 +16,13 @@ export const appAudiencesSchema = z.object({
 export type AppAudiences = z.infer<typeof appAudiencesSchema>;
 export const appSharingViewSchema = appAudiencesSchema.extend({
   appId: z.uuid(), organisationId: z.uuid(), organisationWideAllowed: z.boolean(),
-  people: z.array(z.object({ userId: z.uuid(), email: z.email(), displayName: z.string().nullable() })),
+  publicAllowed: z.boolean().optional(),
+  people: z.array(z.object({
+    userId: z.uuid(),
+    email: z.email(),
+    displayName: z.string().nullable(),
+    role: z.enum(["admin", "member"]).optional(),
+    isCreator: z.boolean().optional(),
+  })),
   governanceDisclosure: z.string(),
 });

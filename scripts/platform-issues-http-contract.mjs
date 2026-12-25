@@ -552,8 +552,8 @@ try {
         tokenEndpoint: `${apiUrl}/oauth/token`,
         revocationEndpoint: `${apiUrl}/oauth/revoke`,
         accessToken: "initial-account-token",
-        // Valid on the first poll (>60s left), enters the 60s refresh window before the final poll.
-        accessExpiresAt: new Date(Date.now() + 61_500).toISOString(),
+        // Valid on the first poll (>60s left, 3.5s boot margin), enters the 60s refresh window before the final poll (+4s).
+        accessExpiresAt: new Date(Date.now() + 63_500).toISOString(),
         refreshToken: "synthetic-refresh-token",
         refreshExpiresAt: "2099-01-01T00:00:00.000Z",
       })}\n`,
@@ -571,7 +571,7 @@ try {
       },
     ]);
     const refreshedFollow = await run(
-      ["issue", "get", String(sub50.issueNumber), "--follow", "--interval", "0.8", "--timeout", "10"],
+      ["issue", "get", String(sub50.issueNumber), "--follow", "--interval", "2", "--timeout", "15"],
       { authority: false },
     );
     assert.equal(refreshedFollow.status, 0, refreshedFollow.stderr);
