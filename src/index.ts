@@ -207,7 +207,7 @@ import {
 } from "./platform-issues.js";
 import { asksForVersion } from "./version-request.js";
 
-const CLI_VERSION = "3.33.1";
+const CLI_VERSION = "3.33.2";
 setCliVersion(CLI_VERSION);
 
 const program = new Command()

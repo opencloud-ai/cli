@@ -1,6 +1,6 @@
 # Public platform snapshots
 
-Generated automatically from `opencloud-ai/platform` commit `0923425d53eda68581a5f656de20075010af7991` (`platform-v3.26.0`) for `@opencloud/cli` `v3.33.1`.
+Generated automatically from `opencloud-ai/platform` commit `5963e96127ba46d5a1d9c4414bc471fd484eeb1b` (`platform-v3.26.1`) for `@opencloud/cli` `v3.33.2`.
 
 Explicitly allowlisted public snapshots included in this mirror (enforced by `scripts/public-boundary.mjs`):
 

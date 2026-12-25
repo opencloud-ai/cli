@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.33.2
+
+- Re-release of `3.33.1` with a regenerated standalone `package-lock.json`
+  including optional peer dependencies so `npm ci` passes cleanly across
+  Linux, Alpine, and macOS release environments.
+
 ## 3.33.1
 
 - Reliability fixes for sandboxes, shared temp directories, and local disk errors:

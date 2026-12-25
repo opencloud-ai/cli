@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "package": "@opencloud/cli",
-  "version": "3.33.1",
+  "version": "3.33.2",
   "sourceRepository": "https://github.com/opencloud-ai/cli",
   "provenance": {
     "source": "recursive --help output generated from cli/opencloud workspace build",
